@@ -83,6 +83,8 @@ pub struct SyncDiagnosticsSnapshot {
     pub sync_lock_misses: u64,
     /// Frames filled with silence on queue starvation.
     pub underrun_frames: u64,
+    /// Available output frames muted by the source-age policy.
+    pub source_age_muted_frames: u64,
 }
 
 /// Cloneable observer. It does not own a stream or prolong its lifecycle.

@@ -1028,6 +1028,9 @@ impl Device {
                     });
                 }
                 missing = missing.saturating_add(rendered.missing as u64);
+                observation.source_age_muted_frames = observation
+                    .source_age_muted_frames
+                    .saturating_add(rendered.source_age_muted as u64);
                 observation.inserted_frames = observation
                     .inserted_frames
                     .saturating_add(rendered.inserted as u64);

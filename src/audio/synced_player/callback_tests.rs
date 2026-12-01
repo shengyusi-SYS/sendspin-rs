@@ -2062,6 +2062,7 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
         let (healthy, consumed) = h.render(OutputTimestampSource::DevicePresentation, 167_000);
         assert!(healthy.iter().all(|sample| *sample > 0.0));
         assert_eq!(consumed, h.frames as u64);
+        let healthy_counts = h.diagnostics.snapshot();
 
         let (late, consumed) = h.render(OutputTimestampSource::DevicePresentation, 207_000);
         assert!(
@@ -2070,6 +2071,9 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
         );
         assert_eq!(consumed, h.frames as u64, "age mute must keep consuming");
         assert!(publication.source_age.muted());
+        let late_counts = h.diagnostics.snapshot();
+        assert_eq!(late_counts.source_age_muted_frames - healthy_counts.source_age_muted_frames, h.frames as u64);
+        assert_eq!(late_counts.underrun_frames, healthy_counts.underrun_frames);
 
         publication
             .source_age
@@ -2078,5 +2082,6 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
         assert!(automatic.iter().all(|sample| *sample > 0.0));
         assert_eq!(consumed, h.frames as u64);
         assert!(!publication.source_age.muted());
+        assert_eq!(h.diagnostics.snapshot().source_age_muted_frames, late_counts.source_age_muted_frames);
     }
 }

@@ -20,6 +20,7 @@ enum FrameRead {
 pub(super) struct Rendered {
     pub consumed: u64,
     pub missing: usize,
+    pub source_age_muted: usize,
     pub inserted: usize,
     pub dropped: usize,
     pub source_cursor_us: Option<i64>,
@@ -72,9 +73,9 @@ impl Reader {
         self.source_age.muted()
     }
 
-    fn gate_output(&mut self, destination: &mut [i32]) {
+    fn gate_output(&mut self, destination: &mut [i32]) -> bool {
         if !self.source_age.enabled() {
-            return;
+            return false;
         }
         let presentation = self.presentation.filter(|_| self.source_age_trusted);
         let now = presentation.and_then(|(now, rate, index)| {
@@ -83,7 +84,9 @@ impl Reader {
         let rate = presentation.map_or(1, |(_, rate, _)| rate);
         if !self.source_age.allow(self.output_source_time, now, rate) {
             destination.fill(0);
+            return true;
         }
+        false
     }
 
     pub(super) fn last_capacity(&self) -> usize {
@@ -471,9 +474,12 @@ impl Reader {
                 if self.waiting {
                     self.output_source_time = None;
                 }
-                self.gate_output(destination);
+                if self.gate_output(destination) && !self.waiting {
+                    rendered.source_age_muted += 1;
+                }
                 continue;
             }
+            let missing_before = rendered.missing;
             let dropped = step == 2
                 && self.take_frame(
                     pipe,
@@ -515,7 +521,9 @@ impl Reader {
                 self.output_source_time = None;
                 rendered.missing += 1;
             }
-            self.gate_output(destination);
+            if self.gate_output(destination) && rendered.missing == missing_before {
+                rendered.source_age_muted += 1;
+            }
             if rendered.first_output_frame.is_none() && self.origin.is_some() {
                 rendered.first_output_frame = Some(index);
             }
@@ -962,7 +970,7 @@ mod source_age_tests {
             reader.configure_source_age(old_hold, true);
             reader.set_presentation(Some(46_000 + extra_delay_us), 1_000, true);
             let mut held = [1; 2];
-            reader.render(
+            let held_result = reader.render(
                 &mut device,
                 &gate.begin_callback(),
                 &checkpoint,
@@ -976,6 +984,7 @@ mod source_age_tests {
                 "the complete old Hold snapshot remains silent after the setter"
             );
             assert_eq!(progress.load(Ordering::Acquire), 2);
+            assert_eq!((held_result.source_age_muted, held_result.missing), (2, 0));
             assert!(reader.source_age_muted());
             reader.configure_source_age(policy.config(), true);
             reader.set_presentation(Some(48_000 + extra_delay_us), 1_000, true);
@@ -997,7 +1006,7 @@ mod source_age_tests {
             assert!(reader.source_age_muted());
             reader.set_presentation(Some(50_000 + extra_delay_us), 1_000, true);
             let mut recovery = [0; 40];
-            reader.render(
+            let recovery_result = reader.render(
                 &mut device,
                 &gate.begin_callback(),
                 &checkpoint,
@@ -1007,6 +1016,7 @@ mod source_age_tests {
                 None,
             );
             assert_eq!(&recovery[..39], &[0; 39]);
+            assert_eq!((recovery_result.source_age_muted, recovery_result.missing), (39, 0));
             assert_eq!(recovery[39], 40, "two healthy 20 ms blocks restore PCM");
             assert!(!reader.source_age_muted());
 
