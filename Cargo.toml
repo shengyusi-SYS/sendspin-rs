@@ -42,7 +42,7 @@ cpal = { git = "https://github.com/shengyusi-SYS/cpal.git", rev = "211cfbc2d814c
 
 # Audio codecs
 flac-codec = "=1.3.2"
-opus-rs = "=0.1.42"
+opus-rs = { git = "https://github.com/restsend/opus-rs", rev = "91f7e8651f6a758b8a2e892b8641b6b2f53a220c" }
 
 # Concurrency
 crossbeam = "0.8"
