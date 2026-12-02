@@ -57,6 +57,35 @@ impl HeadlessPlayerHarness {
         scope: PlayerScope,
         origin: Instant,
     ) -> Result<Self, OpenError> {
+        Self::build(format, clock, renderer, scope, origin, None)
+    }
+
+    /// Exercise device format adaptation using the production enqueue and callback.
+    pub fn with_format_adapter(
+        source: AudioFormat,
+        format: AudioFormat,
+        clock: Arc<Mutex<ClockSync>>,
+        renderer: RendererOwner,
+        scope: PlayerScope,
+        origin: Instant,
+        adapter: impl PcmFormatAdapter + 'static,
+    ) -> Result<Self, OpenError> {
+        validate_output_format(&source)?;
+        let adaptation = DevicePcmAdaptation {
+            source,
+            adapter: Mutex::new(Box::new(adapter)),
+        };
+        Self::build(format, clock, renderer, scope, origin, Some(adaptation))
+    }
+
+    fn build(
+        format: AudioFormat,
+        clock: Arc<Mutex<ClockSync>>,
+        renderer: RendererOwner,
+        scope: PlayerScope,
+        origin: Instant,
+        adaptation: Option<DevicePcmAdaptation>,
+    ) -> Result<Self, OpenError> {
         validate_output_format(&format)?;
         let queue = Arc::new(Mutex::new(PlaybackQueue::new()));
         let gain = GainControl::new(100, false);
@@ -86,6 +115,7 @@ impl HeadlessPlayerHarness {
             source_age,
             diagnostics,
             format,
+            adaptation,
             queue,
             renderer,
             scope,
@@ -107,7 +137,8 @@ impl HeadlessPlayerHarness {
 
     /// Advance the non-realtime worker between two simulated device callbacks.
     pub fn prepare_at(&mut self, now_us: u64) {
-        self.worker.step(self.origin + Duration::from_micros(now_us));
+        self.worker
+            .step(self.origin + Duration::from_micros(now_us));
     }
 
     /// `now_us` is the callback time; `latency_us` supplies trusted device
@@ -129,5 +160,124 @@ impl HeadlessPlayerHarness {
         );
         self.worker.step(captured_at);
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Codec;
+    use std::sync::atomic::AtomicUsize;
+
+    struct BufferedTail {
+        tail: Option<AdaptedPcm>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PcmFormatAdapter for BufferedTail {
+        fn output_frame_bound(&self, input_frames: usize) -> usize {
+            if input_frames == 0 {
+                usize::from(self.tail.is_some())
+            } else {
+                input_frames - 1
+            }
+        }
+
+        fn push(
+            &mut self,
+            mut buffer: AudioBuffer,
+            source_time: SourceFrameTime,
+        ) -> Result<Option<AdaptedPcm>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let last = buffer.samples.len() - 1;
+            self.tail = Some(AdaptedPcm {
+                buffer: AudioBuffer {
+                    timestamp: buffer.timestamp + (last as i64 * 1_000_000 / 48_000),
+                    samples: Arc::from(&buffer.samples[last..]),
+                    format: buffer.format.clone(),
+                },
+                source_time,
+                media_end_us: None,
+            });
+            buffer.samples = Arc::from(&buffer.samples[..last]);
+            Ok(Some(AdaptedPcm {
+                buffer,
+                source_time,
+                media_end_us: None,
+            }))
+        }
+
+        fn finish(&mut self) -> Result<Option<AdaptedPcm>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.tail.take())
+        }
+
+        fn clear(&mut self) {
+            self.tail = None;
+        }
+    }
+
+    #[test]
+    fn device_adaptation_checks_capacity_before_consuming_input_or_tail() {
+        let format = AudioFormat {
+            codec: Codec::Pcm,
+            sample_rate: 48_000,
+            channels: 1,
+            bit_depth: 32,
+            codec_header: None,
+        };
+        let origin = Instant::now();
+        let clock = Arc::new(Mutex::new(ClockSync::new_same_clock(Arc::new(TestClock(
+            origin,
+        )))));
+        let renderer = RendererOwner::new(RendererQueueLimits::new(4, 2, 4).unwrap());
+        let scope = renderer.mint_scope().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let harness = HeadlessPlayerHarness::with_format_adapter(
+            format.clone(),
+            format.clone(),
+            clock,
+            renderer,
+            scope,
+            origin,
+            BufferedTail {
+                tail: None,
+                calls: Arc::clone(&calls),
+            },
+        )
+        .unwrap();
+        let player = harness.player();
+        let input = |timestamp| AudioBuffer {
+            timestamp,
+            samples: Arc::from([i32::MAX / 4; 5]),
+            format: format.clone(),
+        };
+        assert_eq!(
+            player.enqueue_with_source_time(input(1_000_000), SourceFrameTime::Unknown),
+            EnqueueOutcome::FormatMismatch,
+        );
+        assert!(matches!(
+            player.enqueue_source_pcm(input(1_000_000), SourceFrameTime::Unknown),
+            EnqueueOutcome::Accepted {
+                queued_frames: 4,
+                ..
+            }
+        ));
+        assert!(matches!(
+            player.enqueue_source_pcm(input(1_000_104), SourceFrameTime::Unknown),
+            EnqueueOutcome::Full { .. }
+        ));
+        assert!(matches!(player.finish_input(), EnqueueOutcome::Full { .. }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        player.clear();
+        assert!(matches!(
+            player.enqueue_source_pcm(input(2_000_000), SourceFrameTime::Unknown),
+            EnqueueOutcome::Accepted {
+                queued_frames: 4,
+                ..
+            }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 
 mod allocation;
 mod feedback;
+mod format_adapter;
+use format_adapter::PcmTiming;
+pub use format_adapter::{AdaptedPcm, PcmFormatAdapter};
 mod preparation;
 mod reader;
 mod source;
@@ -112,6 +115,10 @@ pub struct ReanchorRequired;
 pub struct SyncedPlayerConfig {
     /// Explicitly selected, leased audio output device.
     device: Device,
+    output: Option<(
+        cpal::SupportedStreamConfig,
+        Option<Box<dyn PcmFormatAdapter>>,
+    )>,
     /// Initial playback volume, 0-100.
     pub volume: u8,
     /// Initial mute state.
@@ -134,10 +141,36 @@ impl SyncedPlayerConfig {
     pub fn new(device: Device) -> Self {
         Self {
             device,
+            output: None,
             volume: 100,
             muted: false,
             buffer_size: None,
         }
+    }
+
+    /// Use the selected configuration on the leased device. An optional
+    /// adapter converts source PCM before queue admission. With an adapter,
+    /// submit PCM using [`SyncedPlayer::enqueue_source_pcm`].
+    pub fn with_device_format(
+        mut self,
+        output: cpal::SupportedStreamConfig,
+        adapter: Option<Box<dyn PcmFormatAdapter>>,
+    ) -> Self {
+        self.output = Some((output, adapter));
+        self
+    }
+
+    /// Look for an unchanged output format on the configured device.
+    pub fn matching_output_config(
+        &self,
+        source: &AudioFormat,
+        preferred_sample_format: SampleFormat,
+    ) -> Result<cpal::SupportedStreamConfig, OpenError> {
+        let supported = self
+            .device
+            .supported_output_configs()
+            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+        select_device_output_config(source, preferred_sample_format, supported)
     }
 }
 
@@ -353,6 +386,7 @@ impl<T: Send + Sync> AudioBufferLifetime for T {}
 
 struct QueuedAudioBuffer {
     source_time: SourceFrameTime,
+    media_end_us: Option<i64>,
     source_id: u64,
     buffer: AudioBuffer,
     _lifetime: Option<Arc<dyn AudioBufferLifetime>>,
@@ -363,6 +397,7 @@ impl Clone for QueuedAudioBuffer {
         Self {
             source_id: self.source_id,
             source_time: self.source_time,
+            media_end_us: self.media_end_us,
             buffer: AudioBuffer {
                 timestamp: self.timestamp,
                 samples: Arc::clone(&self.samples),
@@ -477,12 +512,26 @@ impl PlaybackQueue {
         self.push_with_source_time(buffer, lifetime, SourceFrameTime::Unknown);
     }
 
+    #[cfg(test)]
     fn push_with_source_time(
         &mut self,
         buffer: AudioBuffer,
         lifetime: Option<Arc<dyn AudioBufferLifetime>>,
         source_time: SourceFrameTime,
     ) {
+        self.push_with_timing(buffer, lifetime, source_time.into());
+    }
+
+    fn push_with_timing(
+        &mut self,
+        buffer: AudioBuffer,
+        lifetime: Option<Arc<dyn AudioBufferLifetime>>,
+        timing: PcmTiming,
+    ) {
+        let PcmTiming {
+            source_time,
+            media_end_us,
+        } = timing;
         let source_id = self.next_source_id;
         self.next_source_id = source_id
             .checked_add(1)
@@ -517,6 +566,7 @@ impl PlaybackQueue {
             );
             self.queue.push_back(QueuedAudioBuffer {
                 source_time,
+                media_end_us,
                 source_id,
                 buffer,
                 _lifetime: lifetime,
@@ -567,6 +617,7 @@ impl PlaybackQueue {
                 pos,
                 QueuedAudioBuffer {
                     source_time,
+                    media_end_us,
                     source_id,
                     buffer,
                     _lifetime: lifetime,
@@ -575,6 +626,7 @@ impl PlaybackQueue {
         } else {
             self.queue.push_back(QueuedAudioBuffer {
                 source_time,
+                media_end_us,
                 source_id,
                 buffer,
                 _lifetime: lifetime,
@@ -622,10 +674,12 @@ impl PlaybackQueue {
                 self.initialized = true;
                 break;
             }
-            let end = current.timestamp.saturating_add(
-                ((current.samples.len() / channels) as i128 * 1_000_000 / i128::from(sample_rate))
-                    as i64,
-            );
+            let end = current.media_end_us.unwrap_or_else(|| {
+                current.timestamp.saturating_add(
+                    ((current.samples.len() / channels) as i128 * 1_000_000
+                        / i128::from(sample_rate)) as i64,
+                )
+            });
             self.media_end_us = Some(self.media_end_us.map_or(end, |old| old.max(end)));
             self.retired_through = current.source_id;
             self.current = None;
@@ -651,10 +705,12 @@ impl PlaybackQueue {
         let elapsed = (end / channels) as i128 * 1_000_000;
         self.cursor_us = timestamp.saturating_add((elapsed / i128::from(sample_rate)) as i64);
         self.cursor_remainder = (elapsed % i128::from(sample_rate)) as i64;
-        self.media_end_us = Some(
-            self.media_end_us
-                .map_or(self.cursor_us, |end| end.max(self.cursor_us)),
-        );
+        let disposed = match source.media_end_us {
+            Some(exact) if end == source.samples.len() => exact,
+            Some(exact) => self.cursor_us.min(exact),
+            None => self.cursor_us,
+        };
+        self.media_end_us = Some(self.media_end_us.map_or(disposed, |end| end.max(disposed)));
         self.index = end;
         if self
             .current
@@ -912,6 +968,7 @@ pub struct SyncedPlayer {
     source_age: Arc<source::Publication>,
     diagnostics: SyncDiagnosticsReader,
     format: AudioFormat,
+    adaptation: Option<DevicePcmAdaptation>,
     queue: Arc<Mutex<PlaybackQueue>>,
     renderer: RendererOwner,
     scope: PlayerScope,
@@ -920,6 +977,11 @@ pub struct SyncedPlayer {
     gain: GainControl,
     /// Shared with the audio callback. See [`SyncedPlayer::set_static_delay`].
     static_delay_us: Arc<AtomicU64>,
+}
+
+struct DevicePcmAdaptation {
+    source: AudioFormat,
+    adapter: Mutex<Box<dyn PcmFormatAdapter>>,
 }
 
 impl SyncedPlayer {
@@ -1006,7 +1068,36 @@ impl SyncedPlayer {
     ) -> Result<Self, OpenError> {
         validate_output_format(&format)?;
         let device = config.device;
-        let output_config = preflight_device_output_format(&device, &format)?;
+        let (output_config, format, adaptation) = match config.output {
+            Some((output, Some(adapter))) => {
+                let rendered = AudioFormat {
+                    sample_rate: output.sample_rate(),
+                    channels: u8::try_from(output.channels())
+                        .map_err(|_| OpenError::UnsupportedFormat)?,
+                    ..format.clone()
+                };
+                validate_output_format(&rendered)?;
+                let adaptation = DevicePcmAdaptation {
+                    source: format,
+                    adapter: Mutex::new(adapter),
+                };
+                (output, rendered, Some(adaptation))
+            }
+            Some((output, None)) => {
+                let channels = u16::from(format.channels);
+                if output.sample_rate() != format.sample_rate
+                    || (output.channels() != channels && (channels, output.channels()) != (1, 2))
+                {
+                    return Err(OpenError::UnsupportedFormat);
+                }
+                (output, format, None)
+            }
+            None => (
+                preflight_device_output_format(&device, &format)?,
+                format,
+                None,
+            ),
+        };
         let buffer_size = match config.buffer_size {
             Some(frames) => cpal::BufferSize::Fixed(frames),
             None => default_buffer_size(output_config.sample_rate()),
@@ -1095,6 +1186,7 @@ impl SyncedPlayer {
             source_age,
             diagnostics,
             format,
+            adaptation,
             queue,
             renderer,
             scope,
@@ -1132,6 +1224,122 @@ impl SyncedPlayer {
         self.enqueue_with_optional_lifetime(buffer, None, source_time)
     }
 
+    /// Enqueue source PCM through the optional device format adapter. Without
+    /// an adapter the block already has the configured renderer format.
+    pub fn enqueue_source_pcm(
+        &self,
+        buffer: AudioBuffer,
+        source_time: SourceFrameTime,
+    ) -> EnqueueOutcome {
+        let Some(adaptation) = &self.adaptation else {
+            return self.enqueue_with_source_time(buffer, source_time);
+        };
+        let frames = match validate_enqueue_buffer(&adaptation.source, &buffer) {
+            Ok((frames, _)) => frames,
+            Err(outcome) => return outcome,
+        };
+        if frames == 0 {
+            return self.renderer.enqueue(self.scope, 0);
+        }
+        let mut adapter = adaptation.adapter.lock();
+        let bound = adapter.output_frame_bound(frames);
+        if let Err(outcome) = self.check_adapted_capacity(bound) {
+            return outcome;
+        }
+        self.enqueue_adapted(adapter.push(buffer, source_time), bound)
+    }
+
+    /// Flush a device format adapter at the producer's explicit end of input.
+    pub fn finish_input(&self) -> EnqueueOutcome {
+        let Some(adaptation) = self.adaptation.as_ref() else {
+            return self.buffered_input_outcome();
+        };
+        let mut adapter = adaptation.adapter.lock();
+        let bound = adapter.output_frame_bound(0);
+        if let Err(outcome) = self.check_adapted_capacity(bound) {
+            return outcome;
+        }
+        self.enqueue_adapted(adapter.finish(), bound)
+    }
+
+    fn check_adapted_capacity(&self, frames: usize) -> Result<(), EnqueueOutcome> {
+        let publication = &self.source_age;
+        let mut queue = self.queue.lock();
+        loop {
+            if self.renderer.needs_terminal_check(self.scope) {
+                return Err(self.renderer.enqueue(self.scope, 0));
+            }
+            if frames == 0 {
+                return Ok(());
+            }
+            if queue
+                .reconcile_actual(publication, &self.renderer, self.scope)
+                .is_ok()
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let queued_frames = queue.queued_frames(publication.channels);
+        let queued_buffers = queue.buffer_count();
+        let limits = publication.limits;
+        if frames > limits.max_chunk_frames()
+            || frames > limits.hard_frames().saturating_sub(queued_frames)
+            || queued_buffers >= limits.hard_buffers()
+        {
+            return Err(EnqueueOutcome::Full {
+                queued_frames,
+                queued_buffers,
+            });
+        }
+        Ok(())
+    }
+
+    fn buffered_input_outcome(&self) -> EnqueueOutcome {
+        if self.renderer.needs_terminal_check(self.scope) {
+            // Resolve Closed versus StaleScope using the normal admission gate.
+            return self.renderer.enqueue(self.scope, 0);
+        }
+        match self.renderer_capacity() {
+            Ok(capacity) => EnqueueOutcome::Accepted {
+                queued_frames: capacity.current_frames(),
+                queued_buffers: capacity.current_buffers(),
+            },
+            Err(_) => EnqueueOutcome::StaleScope,
+        }
+    }
+
+    fn enqueue_adapted(
+        &self,
+        result: Result<Option<AdaptedPcm>, Error>,
+        frame_bound: usize,
+    ) -> EnqueueOutcome {
+        match result {
+            Ok(Some(AdaptedPcm {
+                buffer,
+                source_time,
+                media_end_us,
+            })) => {
+                if buffer.samples.len() / usize::from(self.format.channels) > frame_bound {
+                    return EnqueueOutcome::InvalidBuffer;
+                }
+                self.enqueue_rendered(
+                    buffer,
+                    None,
+                    PcmTiming {
+                        source_time,
+                        media_end_us,
+                    },
+                )
+            }
+            Ok(None) => self.buffered_input_outcome(),
+            Err(error) => {
+                log::debug!("Failed to prepare device PCM: {error}");
+                EnqueueOutcome::InvalidBuffer
+            }
+        }
+    }
+
     /// Set source-age admission independently of volume and user mute. Each
     /// callback uses one complete policy snapshot. Hold silences output while
     /// consuming media; Automatic restores ordinary playback. A new millisecond
@@ -1162,6 +1370,19 @@ impl SyncedPlayer {
         lifetime: Option<Arc<dyn AudioBufferLifetime>>,
         source_time: SourceFrameTime,
     ) -> EnqueueOutcome {
+        // One ingress owns format adaptation and capacity for this player.
+        if self.adaptation.is_some() {
+            return EnqueueOutcome::FormatMismatch;
+        }
+        self.enqueue_rendered(buffer, lifetime, source_time.into())
+    }
+
+    fn enqueue_rendered(
+        &self,
+        buffer: AudioBuffer,
+        lifetime: Option<Arc<dyn AudioBufferLifetime>>,
+        timing: PcmTiming,
+    ) -> EnqueueOutcome {
         let channels = self.format.channels as usize;
         let (frames, buffer_duration_us) = match validate_enqueue_buffer(&self.format, &buffer) {
             Ok(validated) => validated,
@@ -1169,17 +1390,24 @@ impl SyncedPlayer {
         };
         let buffer_timestamp = buffer.timestamp;
         let sample_rate = self.format.sample_rate;
+        if let Some(end) = timing.media_end_us {
+            let nominal_end = buffer_timestamp + buffer_duration_us;
+            let device_frame_us = 1_000_000_u64.div_ceil(u64::from(sample_rate));
+            if end < buffer_timestamp || end.abs_diff(nominal_end) > device_frame_us {
+                return EnqueueOutcome::InvalidBuffer;
+            }
+        }
         let mut queue = self.queue.lock();
         let outcome = if let Some(publication) = queue.publication.clone() {
             let mut pending = (buffer, lifetime);
             loop {
-                match queue.try_enqueue_prepared_with_source_time(
+                match queue.try_enqueue_prepared_with_timing(
                     &publication,
                     &self.renderer,
                     self.scope,
                     pending,
                     frames,
-                    source_time,
+                    timing,
                 ) {
                     Ok(outcome) => break outcome,
                     Err(input) => {
@@ -1190,7 +1418,7 @@ impl SyncedPlayer {
             }
         } else {
             self.renderer.enqueue_with_actual(self.scope, frames, || {
-                queue.push_with_source_time(buffer, lifetime, source_time);
+                queue.push_with_timing(buffer, lifetime, timing);
                 queue.enqueue_count += 1;
                 (queue.queued_frames(channels), queue.buffer_count())
             })
@@ -1234,6 +1462,10 @@ impl SyncedPlayer {
 
     /// Clear queued audio and reset playback state.
     pub fn clear(&self) {
+        let mut adapter = self
+            .adaptation
+            .as_ref()
+            .map(|adaptation| adaptation.adapter.lock());
         let channels = self.format.channels as usize;
         let sample_rate = self.format.sample_rate;
 
@@ -1258,6 +1490,9 @@ impl SyncedPlayer {
             }
             fields
         };
+        if let Some(adapter) = &mut adapter {
+            adapter.clear();
+        }
 
         if let Some((queued_us, buffers, cursor_us, generation)) = debug_fields {
             log::debug!(
@@ -1627,7 +1862,12 @@ impl Drop for SyncedPlayer {
     }
 }
 
-fn record_output_error(renderer: &RendererOwner, scope: PlayerScope, error: &Mutex<Option<String>>, err: cpal::Error) {
+fn record_output_error(
+    renderer: &RendererOwner,
+    scope: PlayerScope,
+    error: &Mutex<Option<String>>,
+    err: cpal::Error,
+) {
     let fault = match err.kind() {
         cpal::ErrorKind::DeviceChanged => {
             log::info!("Audio output rerouted without stopping: {err}");
@@ -1641,7 +1881,9 @@ fn record_output_error(renderer: &RendererOwner, scope: PlayerScope, error: &Mut
             log::warn!("Audio underrun reported; backend retains the stream: {err}");
             return;
         }
-        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => RendererFault::OutputInvalidated,
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
+            RendererFault::OutputInvalidated
+        }
         _ => RendererFault::CallbackFailed,
     };
     log::error!("Audio stream error: {err}");
@@ -1675,7 +1917,11 @@ mod tests {
 
     #[test]
     fn output_terminal_contract_nonfatal_route_and_priority_keep_stream_active() {
-        for kind in [cpal::ErrorKind::DeviceChanged, cpal::ErrorKind::RealtimeDenied, cpal::ErrorKind::Xrun] {
+        for kind in [
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::Xrun,
+        ] {
             let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
             let scope = owner.mint_scope().unwrap();
             let error = Mutex::new(None);
@@ -1688,7 +1934,10 @@ mod tests {
 
     #[test]
     fn output_terminal_contract_unavailable_output_preserves_invalidation() {
-        for kind in [cpal::ErrorKind::DeviceNotAvailable, cpal::ErrorKind::StreamInvalidated] {
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::StreamInvalidated,
+        ] {
             let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
             let scope = owner.mint_scope().unwrap();
             let error = Mutex::new(None);
@@ -1706,7 +1955,12 @@ mod tests {
         let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
         let scope = owner.mint_scope().unwrap();
         let error = Mutex::new(None);
-        super::record_output_error(&owner, scope, &error, cpal::Error::new(cpal::ErrorKind::BackendError));
+        super::record_output_error(
+            &owner,
+            scope,
+            &error,
+            cpal::Error::new(cpal::ErrorKind::BackendError),
+        );
         assert_eq!(
             owner.health(scope).unwrap().fault(),
             Some(RendererFault::CallbackFailed)
@@ -1720,17 +1974,26 @@ mod tests {
             let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
             let scope = owner.mint_scope().unwrap();
             if let Some(boundary) = boundary {
-                owner.media_boundary_publisher(scope).unwrap().publish(boundary);
+                owner
+                    .media_boundary_publisher(scope)
+                    .unwrap()
+                    .publish(boundary);
             }
             let error = Mutex::new(None);
             super::record_output_error(
-                &owner, scope, &error, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),
+                &owner,
+                scope,
+                &error,
+                cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),
             );
             let first = owner.teardown(scope).finalization().unwrap();
             assert_eq!(owner.media_boundary_us(scope), Ok(boundary));
             assert_eq!(owner.teardown(scope).finalization(), Some(first));
             let replacement = owner.mint_scope().unwrap();
-            assert_eq!(owner.media_boundary_us(scope), Err(RendererOperationOutcome::StaleScope));
+            assert_eq!(
+                owner.media_boundary_us(scope),
+                Err(RendererOperationOutcome::StaleScope)
+            );
             assert_eq!(owner.media_boundary_us(replacement), Ok(None));
         }
     }

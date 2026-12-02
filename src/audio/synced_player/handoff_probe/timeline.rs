@@ -138,6 +138,7 @@ impl Preparation {
             super::super::super::QueuedAudioBuffer {
                 source_id: entry.source_id,
                 source_time: entry.source_time,
+                media_end_us: entry.media_end_us,
                 buffer: AudioBuffer {
                     timestamp: entry.timestamp,
                     samples: Arc::clone(&entry.samples),
