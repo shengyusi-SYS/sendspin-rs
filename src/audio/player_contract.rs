@@ -2,6 +2,7 @@
 // ABOUTME: Keeps queue accounting, health, and teardown races typed and observable
 
 use crate::audio::synced_player::ingress::ControlGate;
+use crate::audio::synced_player::output_callback::OutputCallbackControl;
 use cpal::traits::StreamTrait;
 use cpal::{DeviceId, OutputTimestampSource, Stream};
 #[cfg(test)]
@@ -749,7 +750,10 @@ struct OwnerState {
 }
 
 enum OwnedTerminalResource {
-    Stream(Stream),
+    Stream {
+        stream: Stream,
+        callback: Option<OutputCallbackControl>,
+    },
     #[cfg(test)]
     Test(Box<dyn Send + 'static>),
 }
@@ -875,7 +879,50 @@ impl RendererOwner {
         scope: PlayerScope,
         stream: Stream,
     ) -> RendererOperationOutcome {
-        self.attach_owned_resource(scope, OwnedTerminalResource::Stream(stream))
+        self.attach_owned_resource(
+            scope,
+            OwnedTerminalResource::Stream {
+                stream,
+                callback: None,
+            },
+        )
+    }
+
+    pub(crate) fn attach_prepared_output_stream(
+        &self,
+        scope: PlayerScope,
+        stream: Stream,
+        callback: OutputCallbackControl,
+    ) -> RendererOperationOutcome {
+        self.attach_owned_resource(
+            scope,
+            OwnedTerminalResource::Stream {
+                stream,
+                callback: Some(callback),
+            },
+        )
+    }
+
+    /// Access the control endpoint under the existing scope fence. The caller
+    /// must return without waiting for the callback or calling the owner again.
+    #[allow(dead_code)]
+    pub(crate) fn with_output_callback_control<T>(
+        &self,
+        scope: PlayerScope,
+        use_control: impl FnOnce(&mut OutputCallbackControl) -> T,
+    ) -> Option<T> {
+        let mut owner = self.shared.state.lock();
+        let Some((
+            resource_scope,
+            OwnedTerminalResource::Stream {
+                callback: Some(callback),
+                ..
+            },
+        )) = owner.terminal_resource.as_mut()
+        else {
+            return None;
+        };
+        (*resource_scope == scope).then(|| use_control(callback))
     }
 
     /// Observe the original owned output stream without starting or replacing it.
@@ -895,7 +942,9 @@ impl RendererOwner {
         if !state.accepting || state.terminal_state != TerminalState::Open {
             return Ok(OutputRouteObservation::Closed);
         }
-        let Some((resource_scope, OwnedTerminalResource::Stream(stream))) = owner.terminal_resource.as_ref() else {
+        let Some((resource_scope, OwnedTerminalResource::Stream { stream, .. })) =
+            owner.terminal_resource.as_ref()
+        else {
             return Ok(OutputRouteObservation::Unknown);
         };
         if *resource_scope != scope {
@@ -922,13 +971,16 @@ impl RendererOwner {
         if !state.accepting || state.terminal_state != TerminalState::Open {
             return Ok(RendererOperationOutcome::Closed);
         }
-        let Some((resource_scope, OwnedTerminalResource::Stream(stream))) =
+        let Some((resource_scope, OwnedTerminalResource::Stream { stream, callback })) =
             owner.terminal_resource.as_ref()
         else {
             return Ok(RendererOperationOutcome::Closed);
         };
         if *resource_scope != scope {
             return Ok(RendererOperationOutcome::StaleScope);
+        }
+        if let Some(callback) = callback {
+            callback.check_for_error()?;
         }
         stream
             .play()
@@ -1893,7 +1945,10 @@ impl RendererOwner {
 
         let resource_was_owned = terminal_resource.is_some();
         match terminal_resource {
-            Some(OwnedTerminalResource::Stream(stream)) => drop(stream),
+            Some(OwnedTerminalResource::Stream { stream, callback }) => {
+                drop(stream);
+                drop(callback);
+            }
             #[cfg(test)]
             Some(OwnedTerminalResource::Test(resource)) => drop(resource),
             None => {}

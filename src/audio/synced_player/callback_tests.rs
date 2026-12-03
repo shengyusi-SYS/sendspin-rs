@@ -26,15 +26,26 @@ impl Clock for CallbackClock {
     }
 }
 
-type DataCallback = Box<
-    dyn FnMut(
-            &mut [f32],
-            OutputStreamTimestamp,
-            OutputTimestampSource,
-            Option<cpal::OutputTimestampDiagnostics>,
-            Instant,
-        ) + Send,
->;
+struct DataCallback {
+    prepared: PreparedOutputCallback,
+    mono_to_stereo: bool,
+}
+
+impl DataCallback {
+    fn render(
+        &mut self,
+        data: &mut [f32],
+        timestamp: OutputStreamTimestamp,
+        source: OutputTimestampSource,
+        evidence: Option<cpal::OutputTimestampDiagnostics>,
+        captured_at: Instant,
+    ) {
+        render_output_channels(data, self.mono_to_stereo, |input| {
+            self.prepared
+                .render(input, timestamp, source, evidence, captured_at);
+        });
+    }
+}
 
 pub(super) struct Harness {
     callback: DataCallback,
@@ -140,7 +151,7 @@ impl Harness {
         let diagnostics = SyncDiagnosticsReader::new(clock.clone());
         let static_delay_us = Arc::new(AtomicU64::new(0));
         let gain_control = GainControl::new(100, false);
-        let (mut callback, worker) = make_output_callback::<f32>(
+        let (callback, worker) = make_output_callback(
             queue.clone(),
             clock,
             format,
@@ -156,11 +167,10 @@ impl Harness {
         )
         .unwrap();
         Self {
-            callback: Box::new(move |data, timestamp, source, evidence, instant| {
-                render_output_channels(data, channels == 1, |input| {
-                    callback(input, timestamp, source, evidence, instant)
-                });
-            }),
+            callback: DataCallback {
+                prepared: callback,
+                mono_to_stereo: channels == 1,
+            },
             worker,
             origin,
             now_us: if prefill { 823_000 } else { 0 }, // Existing prefills start at 1000ms.
@@ -244,7 +254,7 @@ impl Harness {
         assert_eq!(self.owner.consumed_frames(self.scope).unwrap(), before);
         let mut data = vec![0.0; self.frames * 2];
         let callback = StreamInstant::from_nanos(self.now_us * 1_000);
-        (self.callback)(
+        self.callback.render(
             &mut data,
             OutputStreamTimestamp {
                 callback,
@@ -591,7 +601,7 @@ fn assert_prepared_playback_survives_contention(block_renderer: bool) {
     let queue_guard = (!block_renderer).then(|| queue.lock());
     let callback = StreamInstant::from_nanos(h.now_us * 1_000);
     let mut data = vec![0.0; 882];
-    (h.callback)(
+    h.callback.render(
         &mut data,
         OutputStreamTimestamp {
             callback,
@@ -984,7 +994,7 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
         })),
     };
     let diagnostics = SyncDiagnosticsReader::new(Arc::clone(&clock));
-    let (mut callback, mut worker) = make_output_callback::<f32>(
+    let (mut callback, mut worker) = make_output_callback(
         queue,
         clock,
         format,
@@ -999,8 +1009,8 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
         playback: StreamInstant::from_nanos(micros * 1_000),
     };
     worker.step(origin);
-    let mut silence = [0.0];
-    callback(
+    let mut silence = [0.0_f32];
+    callback.render(
         &mut silence,
         timestamp(0),
         OutputTimestampSource::DevicePresentation,
@@ -1013,8 +1023,8 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
     let now = origin + Duration::from_millis(1);
     worker.step(now);
     // K=B=20 at 1 kHz: this single device buffer crosses three scratch blocks.
-    let mut output = [0.0; 45];
-    callback(
+    let mut output = [0.0_f32; 45];
+    callback.render(
         &mut output,
         timestamp(1_000),
         OutputTimestampSource::DevicePresentation,
@@ -1201,7 +1211,7 @@ fn callback_worker_pause_drains_prepared_pcm_then_resumes_without_skipping() {
         let now = h.origin + Duration::from_micros(h.now_us);
         let callback = StreamInstant::from_nanos(h.now_us * 1_000);
         let mut output = vec![-1.0; frames * 2];
-        (h.callback)(
+        h.callback.render(
             &mut output,
             OutputStreamTimestamp {
                 callback,
@@ -1291,7 +1301,7 @@ fn callback_inflight_consumption_remains_final_while_owner_joins_resource() {
     let instant = StreamInstant::from_nanos(h.now_us * 1_000);
     let callback_thread = thread::spawn(move || {
         let mut output = vec![-1.0; 20];
-        callback(
+        callback.render(
             &mut output,
             OutputStreamTimestamp {
                 callback: instant,
@@ -1399,7 +1409,7 @@ fn media_timeline_close_and_fault_freeze_boundary_after_inflight_callback() {
         let instant = StreamInstant::from_nanos(h.now_us * 1_000);
         let in_flight = thread::spawn(move || {
             let mut output = vec![-1.0; 90];
-            callback(
+            callback.render(
                 &mut output,
                 OutputStreamTimestamp {
                     callback: instant,
@@ -1446,7 +1456,7 @@ fn media_timeline_close_and_fault_freeze_boundary_after_inflight_callback() {
         armed.store(true, Ordering::Release);
         let silent_in_flight = thread::spawn(move || {
             let mut after_close = vec![-1.0; 20];
-            callback(
+            callback.render(
                 &mut after_close,
                 OutputStreamTimestamp {
                     callback: instant + Duration::from_millis(45),
@@ -1550,7 +1560,7 @@ fn callback_streaming_append_preserves_continuous_pcm() {
                         let callback_frames = rate as usize * request_ms as usize / 1_000;
                         let timestamp = StreamInstant::from_nanos((833_000 + ms * 1_000) * 1_000);
                         let mut output = vec![0.0; callback_frames * 2];
-                        (h.callback)(
+                        h.callback.render(
                             &mut output,
                             OutputStreamTimestamp {
                                 callback: timestamp,

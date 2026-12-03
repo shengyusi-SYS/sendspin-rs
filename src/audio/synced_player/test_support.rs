@@ -1,9 +1,13 @@
-//! Hermetic driver for the production queue, admission, worker and f32 callback.
-//! No device lease, platform stream, network or worker thread is created. The caller
-//! owns the driver and advances its synthetic clock. This is not a product backend.
+//! Hermetic fixtures for Sendspin rendering. Drive the preparation worker
+//! directly with a synthetic clock, or exercise the CPAL stream lifecycle with
+//! a software device that invokes the callback on demand.
 use super::*;
 use crate::sync::Clock;
 use cpal::{OutputStreamTimestamp, OutputTimestampSource, StreamInstant};
+
+pub use super::software_output::{
+    SoftwareOutputBlock, SoftwareOutputDevice, SoftwareOutputLifecycle, SoftwareOutputStreamId,
+};
 
 struct TestClock(Instant);
 impl Clock for TestClock {
@@ -19,21 +23,11 @@ impl Clock for TestClock {
     }
 }
 
-type Callback = Box<
-    dyn FnMut(
-            &mut [f32],
-            OutputStreamTimestamp,
-            OutputTimestampSource,
-            Option<cpal::OutputTimestampDiagnostics>,
-            Instant,
-        ) + Send,
->;
-
 /// The player is shared independently of the driver: enqueue and callback do not
 /// acquire a harness-wide lock. Drop the driver and player to release all resources.
 pub struct HeadlessPlayerHarness {
     player: Arc<SyncedPlayer>,
-    callback: Callback,
+    callback: PreparedOutputCallback,
     worker: runtime::Worker,
     origin: Instant,
 }
@@ -91,7 +85,7 @@ impl HeadlessPlayerHarness {
         let gain = GainControl::new(100, false);
         let static_delay_us = Arc::new(AtomicU64::new(0));
         let diagnostics = SyncDiagnosticsReader::new(clock.clone());
-        let (callback, worker) = make_output_callback::<f32>(
+        let (callback, worker) = make_output_callback(
             queue.clone(),
             clock,
             format.clone(),
@@ -125,7 +119,7 @@ impl HeadlessPlayerHarness {
         });
         Ok(Self {
             player,
-            callback: Box::new(callback),
+            callback,
             worker,
             origin,
         })
@@ -148,7 +142,7 @@ impl HeadlessPlayerHarness {
         self.worker.step(captured_at);
         let mut output = vec![0.0; frames * usize::from(self.player.format.channels)];
         let callback = StreamInstant::from_nanos(now_us * 1_000);
-        (self.callback)(
+        self.callback.render(
             &mut output,
             OutputStreamTimestamp {
                 callback,

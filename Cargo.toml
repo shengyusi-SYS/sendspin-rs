@@ -9,9 +9,9 @@ repository = "https://github.com/Sendspin/sendspin-rs"
 
 [features]
 default = []
-# Hermetic T2: exercise real prepared admission and callback without a device.
-# Owned by playback maintainers; retire for equivalent upstream support.
-test-support = []
+# Hermetic T2 for stream ownership, prepared admission, and callbacks in software.
+# Owned by playback maintainers. Retire for equivalent upstream support.
+test-support = ["cpal/custom"]
 native-tls = [
     "tokio-tungstenite/native-tls",
     "dep:tokio-native-tls",

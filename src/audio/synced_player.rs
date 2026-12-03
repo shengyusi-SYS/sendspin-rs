@@ -2,14 +2,14 @@
 // ABOUTME: Uses DAC callback timestamps to drop/insert frames for alignment
 
 use crate::audio::gain::{GainControl, GainRamp};
-#[cfg(test)]
-use crate::audio::player_contract::RendererCallbackPermit;
 use crate::audio::player_contract::{
     CallbackWindow, EnqueueOutcome, FramePresentation, OpenError, OutputBackendError, PlayerScope,
-    PreStartAbortOutcome, RendererCapacitySnapshot, RendererFault, RendererHealthSnapshot,
+    PreStartAbortOutcome, RendererCapacitySnapshot, RendererHealthSnapshot,
     RendererOperationOutcome, RendererOwner, RendererQueueLimits, ScheduledArmOutcome,
     ScheduledStartOutcome, StartState, TerminalOutcome,
 };
+#[cfg(test)]
+use crate::audio::player_contract::{RendererCallbackPermit, RendererFault};
 use crate::audio::{AudioBuffer, AudioFormat, SyncDiagnosticsReader, SyncDiagnosticsSnapshot};
 use crate::error::Error;
 use crate::log_sampling::should_log_sample;
@@ -42,6 +42,7 @@ pub use source_age::{SourceAgePolicy, SourceFrameTime};
 mod transport;
 
 pub(crate) mod ingress;
+pub(crate) mod output_callback;
 mod runtime;
 
 /// Callback for post-processing audio samples before output.
@@ -907,6 +908,7 @@ struct CallbackConfig {
     static_delay_us: Arc<AtomicU64>,
 }
 
+#[derive(Clone)]
 struct CallbackOutputs {
     error: Arc<Mutex<Option<String>>>,
     renderer: RendererOwner,
@@ -1251,7 +1253,7 @@ impl SyncedPlayer {
             OutputSelection::Negotiated(output) => output,
         };
         let diagnostics = SyncDiagnosticsReader::new(Arc::clone(&clock_sync));
-        let stream = Self::build_stream(
+        let (stream, callback_control) = Self::build_stream(
             &device,
             output,
             buffer_size,
@@ -1263,7 +1265,9 @@ impl SyncedPlayer {
             diagnostics.clone(),
         )
         .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
-        if renderer.attach_output_stream(scope, stream) != RendererOperationOutcome::Applied {
+        if renderer.attach_prepared_output_stream(scope, stream, callback_control)
+            != RendererOperationOutcome::Applied
+        {
             let _ = renderer.teardown(scope);
             return Err(OpenError::Backend(OutputBackendError::new(
                 "renderer rejected opened stream ownership",
@@ -1809,12 +1813,8 @@ impl SyncedPlayer {
         mut cb_config: CallbackConfig,
         outputs: CallbackOutputs,
         diagnostics: SyncDiagnosticsReader,
-    ) -> Result<Stream, Error> {
-        let CallbackOutputs {
-            error,
-            renderer,
-            scope,
-        } = outputs;
+    ) -> Result<(Stream, output_callback::OutputCallbackControl), Error> {
+        let scope = outputs.scope;
         let device_config = output.config();
         let mut stream_config = device_config.config();
         stream_config.buffer_size = buffer_size;
@@ -1823,27 +1823,32 @@ impl SyncedPlayer {
 
         macro_rules! output_stream {
             ($sample:ty) => {{
-                let renderer_for_error = renderer.clone();
-                let renderer_for_preparation = renderer.clone();
-                let (mut callback, worker) = make_output_callback::<$sample>(
+                let (callback, worker) = make_output_callback(
                     queue,
                     clock_sync,
                     format,
                     cb_config,
-                    renderer,
+                    outputs.renderer.clone(),
                     scope,
                     diagnostics,
                 )?;
                 let resource = worker.spawn()?;
+                let renderer_for_preparation = outputs.renderer.clone();
                 renderer_for_preparation
                     .attach_preparation_resource(scope, Box::new(resource))
                     .map_err(|_| Error::Output("renderer rejected preparation ownership".into()))?;
+                let (mut slot, control) = output_callback::slot(callback, outputs);
+                let errors = Arc::clone(&control.errors);
                 let result = build_prepared_output_stream(
                     device,
                     stream_config,
                     move |data: &mut [$sample], info: &cpal::OutputCallbackInfo| {
+                        let Some(callback) = slot.at_boundary() else {
+                            data.fill(<$sample as Sample>::EQUILIBRIUM);
+                            return;
+                        };
                         render_output_channels(data, mono_to_stereo, |input| {
-                            callback(
+                            callback.render(
                                 input,
                                 info.timestamp(),
                                 info.timestamp_source(),
@@ -1852,13 +1857,13 @@ impl SyncedPlayer {
                             );
                         });
                     },
-                    move |err| record_output_error(&renderer_for_error, scope, &error, err),
+                    move |err| errors.record(err),
                 )
                 .map_err(|e| Error::Output(e.to_string()));
                 if result.is_err() {
                     let _ = renderer_for_preparation.teardown(scope);
                 }
-                result
+                result.map(|stream| (stream, control))
             }};
         }
 
@@ -1925,54 +1930,61 @@ where
     device.build_output_stream(config, data_callback, error_callback, None)
 }
 
-/// Canonical data callback, constructed independently of opening the native stream.
-/// The stream wrapper supplies one paired timestamp/source and one local capture instant.
-fn make_output_callback<T: cpal::SizedSample + cpal::FromSample<f32>>(
+/// Rendering state for one player scope. The output stream supplies the native
+/// sample buffer, its timestamps, and the local capture instant.
+struct PreparedOutputCallback {
+    device: runtime::Device,
+    config: CallbackConfig,
+    renderer: RendererOwner,
+    scope: PlayerScope,
+}
+
+impl PreparedOutputCallback {
+    fn render<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        timestamp: cpal::OutputStreamTimestamp,
+        source: cpal::OutputTimestampSource,
+        evidence: Option<cpal::OutputTimestampDiagnostics>,
+        captured_at: Instant,
+    ) {
+        self.device.render(
+            data,
+            timestamp,
+            source,
+            evidence,
+            captured_at,
+            &mut self.config,
+            &self.renderer,
+            self.scope,
+        );
+    }
+}
+
+fn make_output_callback(
     queue: Arc<Mutex<PlaybackQueue>>,
     clock_sync: Arc<Mutex<ClockSync>>,
     format: AudioFormat,
-    mut cb_config: CallbackConfig,
-    renderer_for_data: RendererOwner,
+    config: CallbackConfig,
+    renderer: RendererOwner,
     scope: PlayerScope,
     diagnostics: SyncDiagnosticsReader,
-) -> Result<
-    (
-        impl FnMut(
-                &mut [T],
-                cpal::OutputStreamTimestamp,
-                cpal::OutputTimestampSource,
-                Option<cpal::OutputTimestampDiagnostics>,
-                Instant,
-            ) + Send,
-        runtime::Worker,
-    ),
-    Error,
-> {
-    let (mut device, worker) = runtime::build(
+) -> Result<(PreparedOutputCallback, runtime::Worker), Error> {
+    let (device, worker) = runtime::build(
         queue,
         clock_sync,
         &format,
-        &cb_config,
-        renderer_for_data.clone(),
+        &config,
+        renderer.clone(),
         scope,
         diagnostics,
     )?;
     Ok((
-        move |data: &mut [T],
-              timestamp: cpal::OutputStreamTimestamp,
-              source: cpal::OutputTimestampSource,
-              evidence: Option<cpal::OutputTimestampDiagnostics>,
-              captured_at: Instant| {
-            device.render(
-                data,
-                timestamp,
-                source,
-                evidence,
-                captured_at,
-                &mut cb_config,
-                &renderer_for_data,
-                scope,
-            );
+        PreparedOutputCallback {
+            device,
+            config,
+            renderer,
+            scope,
         },
         worker,
     ))
@@ -1982,35 +1994,6 @@ impl Drop for SyncedPlayer {
     fn drop(&mut self) {
         let _ = self.teardown();
     }
-}
-
-fn record_output_error(
-    renderer: &RendererOwner,
-    scope: PlayerScope,
-    error: &Mutex<Option<String>>,
-    err: cpal::Error,
-) {
-    let fault = match err.kind() {
-        cpal::ErrorKind::DeviceChanged => {
-            log::info!("Audio output rerouted without stopping: {err}");
-            return;
-        }
-        cpal::ErrorKind::RealtimeDenied => {
-            log::warn!("Audio thread priority promotion failed (non-fatal): {err}");
-            return;
-        }
-        cpal::ErrorKind::Xrun => {
-            log::warn!("Audio underrun reported; backend retains the stream: {err}");
-            return;
-        }
-        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
-            RendererFault::OutputInvalidated
-        }
-        _ => RendererFault::CallbackFailed,
-    };
-    log::error!("Audio stream error: {err}");
-    *error.lock() = Some(err.to_string());
-    let _ = renderer.fault(scope, fault);
 }
 
 #[cfg(test)]
@@ -2037,6 +2020,20 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::thread;
 
+    fn record_output_error(
+        renderer: &RendererOwner,
+        scope: PlayerScope,
+        error: &Arc<Mutex<Option<String>>>,
+        err: cpal::Error,
+    ) {
+        super::output_callback::StreamErrors::new(super::CallbackOutputs {
+            renderer: renderer.clone(),
+            scope,
+            error: Arc::clone(error),
+        })
+        .record(err);
+    }
+
     #[test]
     fn output_terminal_contract_nonfatal_route_and_priority_keep_stream_active() {
         for kind in [
@@ -2046,8 +2043,8 @@ mod tests {
         ] {
             let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
             let scope = owner.mint_scope().unwrap();
-            let error = Mutex::new(None);
-            super::record_output_error(&owner, scope, &error, cpal::Error::new(kind));
+            let error = Arc::new(Mutex::new(None));
+            record_output_error(&owner, scope, &error, cpal::Error::new(kind));
             assert_eq!(owner.health(scope).unwrap().fault(), None, "{kind:?}");
             assert!(error.lock().is_none(), "{kind:?}");
             assert_eq!(owner.close(scope), RendererOperationOutcome::Applied);
@@ -2062,8 +2059,8 @@ mod tests {
         ] {
             let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
             let scope = owner.mint_scope().unwrap();
-            let error = Mutex::new(None);
-            super::record_output_error(&owner, scope, &error, cpal::Error::new(kind));
+            let error = Arc::new(Mutex::new(None));
+            record_output_error(&owner, scope, &error, cpal::Error::new(kind));
             assert_eq!(
                 owner.health(scope).unwrap().fault(),
                 Some(RendererFault::OutputInvalidated)
@@ -2076,8 +2073,8 @@ mod tests {
     fn output_terminal_contract_other_failure_remains_terminal() {
         let owner = RendererOwner::new(RendererQueueLimits::new(8, 2, 4).unwrap());
         let scope = owner.mint_scope().unwrap();
-        let error = Mutex::new(None);
-        super::record_output_error(
+        let error = Arc::new(Mutex::new(None));
+        record_output_error(
             &owner,
             scope,
             &error,
@@ -2101,8 +2098,8 @@ mod tests {
                     .unwrap()
                     .publish(boundary);
             }
-            let error = Mutex::new(None);
-            super::record_output_error(
+            let error = Arc::new(Mutex::new(None));
+            record_output_error(
                 &owner,
                 scope,
                 &error,
@@ -4180,6 +4177,10 @@ mod tests {
 mod callback_tests;
 #[cfg(test)]
 mod output_config_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "synced_player/test_support/software_output.rs"]
+mod software_output;
 
 // Temporary protocol experiment; not wired into the production player.
 #[cfg(test)]
