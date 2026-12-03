@@ -14,6 +14,14 @@ use std::thread::{self, JoinHandle};
 
 pub(super) const OBSERVATIONS: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    // Observe the actual transport allocation from the custom CPAL stream
+    // constructor, which runs on the same thread after preparation is built.
+    pub(super) static PREPARED_WINDOW_CAPACITY: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Four callback periods cover at most two source reads per output frame,
 /// one period of late-start prefix and one period of replenishment slack.
 /// The current partial window and control-handoff credit are additional slots.
@@ -274,6 +282,8 @@ pub(super) fn build(
     .ok_or_else(|| Error::Output("player allocation size overflow".into()))?;
     let (producer, pipe) = transport::pipe(windows, frames, channels)
         .ok_or_else(|| Error::Output("invalid PCM transport dimensions".into()))?;
+    #[cfg(test)]
+    PREPARED_WINDOW_CAPACITY.set(Some(producer.available_credits()));
     let publication = Publication::new(&owner, scope, channels, limits)
         .map_err(|_| Error::Output("stale renderer publication".into()))?;
     {

@@ -15,7 +15,10 @@ use crate::error::Error;
 use crate::log_sampling::should_log_sample;
 use crate::sync::ClockSync;
 use cpal::traits::DeviceTrait;
-use cpal::{Device, SampleFormat, Stream, StreamConfig};
+use cpal::{
+    BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange,
+};
 use cpal::{Sample, I24};
 use parking_lot::Mutex;
 #[cfg(test)]
@@ -111,14 +114,89 @@ impl DeviceDelayMs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReanchorRequired;
 
+/// A selected CPAL format and callback capacity evidence for one leased device.
+#[derive(Debug)]
+pub struct NegotiatedOutput {
+    config: SupportedStreamConfig,
+    // None means no compatible range was reported. Unknown means a compatible
+    // range was reported but cannot bound callbacks, even with a fixed request.
+    buffer_range: Option<SupportedBufferSize>,
+}
+
+impl NegotiatedOutput {
+    /// Read the chosen format to configure source PCM adaptation before opening.
+    pub fn config(&self) -> &SupportedStreamConfig {
+        &self.config
+    }
+
+    fn with_ranges(
+        config: SupportedStreamConfig,
+        ranges: impl Iterator<Item = SupportedStreamConfigRange>,
+    ) -> Self {
+        let buffer_range = ranges
+            .filter(|range| {
+                range.channels() == config.channels()
+                    && range.sample_format() == config.sample_format()
+                    && range.min_sample_rate() <= config.sample_rate()
+                    && config.sample_rate() <= range.max_sample_rate()
+            })
+            .map(|range| *range.buffer_size())
+            .reduce(|a, b| match (a, b) {
+                (
+                    SupportedBufferSize::Range {
+                        min: a_min,
+                        max: a_max,
+                    },
+                    SupportedBufferSize::Range {
+                        min: b_min,
+                        max: b_max,
+                    },
+                ) => SupportedBufferSize::Range {
+                    min: a_min.min(b_min),
+                    max: a_max.max(b_max),
+                },
+                _ => SupportedBufferSize::Unknown,
+            });
+        Self {
+            config,
+            buffer_range,
+        }
+    }
+
+    fn callback_capacity(&self, buffer_size: BufferSize) -> Option<usize> {
+        let fixed = match buffer_size {
+            BufferSize::Fixed(frames) => Some(frames as usize),
+            BufferSize::Default => None,
+        };
+        match self.buffer_range {
+            Some(SupportedBufferSize::Range { max, .. }) => {
+                Some((max as usize).max(fixed.unwrap_or(0)))
+            }
+            Some(SupportedBufferSize::Unknown) => None,
+            None => fixed,
+        }
+    }
+}
+
+enum OutputSelection {
+    Explicit(SupportedStreamConfig),
+    Negotiated(NegotiatedOutput),
+}
+
+impl OutputSelection {
+    fn config(&self) -> &SupportedStreamConfig {
+        match self {
+            Self::Explicit(config) => config,
+            Self::Negotiated(output) => output.config(),
+        }
+    }
+}
+
 /// Configuration for [`SyncedPlayer`] construction.
 pub struct SyncedPlayerConfig {
     /// Explicitly selected, leased audio output device.
     device: Device,
-    output: Option<(
-        cpal::SupportedStreamConfig,
-        Option<Box<dyn PcmFormatAdapter>>,
-    )>,
+    output: Option<(OutputSelection, Option<Box<dyn PcmFormatAdapter>>)>,
     /// Initial playback volume, 0-100.
     pub volume: u8,
     /// Initial mute state.
@@ -153,24 +231,47 @@ impl SyncedPlayerConfig {
     /// submit PCM using [`SyncedPlayer::enqueue_source_pcm`].
     pub fn with_device_format(
         mut self,
-        output: cpal::SupportedStreamConfig,
+        output: SupportedStreamConfig,
         adapter: Option<Box<dyn PcmFormatAdapter>>,
     ) -> Self {
-        self.output = Some((output, adapter));
+        self.output = Some((OutputSelection::Explicit(output), adapter));
+        self
+    }
+
+    /// Select a format and callback capacity from the leased device's current
+    /// capabilities. Supply its default configuration as `preferred`. When
+    /// the requested PCM format cannot be matched, use the default format.
+    pub fn negotiate_device_format(
+        &self,
+        requested: &AudioFormat,
+        preferred: SupportedStreamConfig,
+    ) -> Result<NegotiatedOutput, OpenError> {
+        validate_output_format(requested)?;
+        negotiate_device_output(&self.device, requested, preferred, true)
+    }
+
+    /// Open with the result of [`Self::negotiate_device_format`] on this lease.
+    /// Re-negotiate after a route change. With an adapter, submit PCM using
+    /// [`SyncedPlayer::enqueue_source_pcm`].
+    pub fn with_negotiated_output(
+        mut self,
+        output: NegotiatedOutput,
+        adapter: Option<Box<dyn PcmFormatAdapter>>,
+    ) -> Self {
+        self.output = Some((OutputSelection::Negotiated(output), adapter));
         self
     }
 
     /// Look for an unchanged output format on the configured device.
+    /// To carry the capacity evidence into stream creation, use
+    /// [`Self::negotiate_device_format`] and [`Self::with_negotiated_output`].
     pub fn matching_output_config(
         &self,
         source: &AudioFormat,
         preferred_sample_format: SampleFormat,
-    ) -> Result<cpal::SupportedStreamConfig, OpenError> {
-        let supported = self
-            .device
-            .supported_output_configs()
-            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
-        select_device_output_config(source, preferred_sample_format, supported)
+    ) -> Result<SupportedStreamConfig, OpenError> {
+        let ranges: Vec<_> = supported_output_configs(&self.device)?.collect();
+        select_device_output_config(source, preferred_sample_format, &ranges)
     }
 }
 
@@ -291,49 +392,72 @@ fn render_output_channels<T: cpal::Sample>(
     }
 }
 
-fn preflight_device_output_format(
+fn supported_output_configs(
     device: &Device,
-    format: &AudioFormat,
-) -> Result<cpal::SupportedStreamConfig, OpenError> {
-    let default_config = device
-        .default_output_config()
-        .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
-    let supported = device
+) -> Result<impl Iterator<Item = SupportedStreamConfigRange>, OpenError> {
+    device
         .supported_output_configs()
-        .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
-    select_device_output_config(format, default_config.sample_format(), supported)
+        .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))
+}
+
+fn negotiate_device_output(
+    device: &Device,
+    requested: &AudioFormat,
+    preferred: SupportedStreamConfig,
+    fallback_to_default: bool,
+) -> Result<NegotiatedOutput, OpenError> {
+    if preferred.sample_rate() == requested.sample_rate
+        && preferred.channels() == u16::from(requested.channels)
+        && supports_sample_format(preferred.sample_format())
+        && matches!(*preferred.buffer_size(), SupportedBufferSize::Range { min, max } if max > 0 && min <= max)
+    {
+        return Ok(NegotiatedOutput {
+            config: preferred,
+            buffer_range: Some(*preferred.buffer_size()),
+        });
+    }
+
+    let ranges: Vec<_> = supported_output_configs(device)?.collect();
+    let selected = match select_device_output_config(requested, preferred.sample_format(), &ranges)
+    {
+        Err(OpenError::UnsupportedFormat) if fallback_to_default => preferred,
+        result => result?,
+    };
+    Ok(NegotiatedOutput::with_ranges(selected, ranges.into_iter()))
+}
+
+fn supports_sample_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32
+            | SampleFormat::F64
+            | SampleFormat::I8
+            | SampleFormat::I16
+            | SampleFormat::I24
+            | SampleFormat::I32
+            | SampleFormat::I64
+            | SampleFormat::U8
+            | SampleFormat::U16
+            | SampleFormat::U32
+            | SampleFormat::U64
+    )
 }
 
 fn select_device_output_config(
     format: &AudioFormat,
     preferred_sample_format: SampleFormat,
-    supported: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
-) -> Result<cpal::SupportedStreamConfig, OpenError> {
-    let candidates: Vec<_> = supported
-        .filter(|range| {
-            matches!(
-                range.sample_format(),
-                SampleFormat::F32
-                    | SampleFormat::F64
-                    | SampleFormat::I8
-                    | SampleFormat::I16
-                    | SampleFormat::I24
-                    | SampleFormat::I32
-                    | SampleFormat::I64
-                    | SampleFormat::U8
-                    | SampleFormat::U16
-                    | SampleFormat::U32
-                    | SampleFormat::U64
-            ) && range.min_sample_rate() <= format.sample_rate
-                && format.sample_rate <= range.max_sample_rate()
-        })
-        .collect();
+    ranges: &[SupportedStreamConfigRange],
+) -> Result<SupportedStreamConfig, OpenError> {
+    let candidates = ranges.iter().filter(|range| {
+        supports_sample_format(range.sample_format())
+            && range.min_sample_rate() <= format.sample_rate
+            && format.sample_rate <= range.max_sample_rate()
+    });
     let channels = select_output_channels(
         u16::from(format.channels),
-        candidates.iter().map(|range| range.channels()),
+        candidates.clone().map(|range| range.channels()),
     )?;
     candidates
-        .into_iter()
         .filter(|range| range.channels() == channels)
         .min_by_key(|range| range.sample_format() != preferred_sample_format)
         .map(|range| range.with_sample_rate(format.sample_rate))
@@ -352,31 +476,6 @@ fn default_buffer_size(sample_rate: u32) -> cpal::BufferSize {
     } else {
         cpal::BufferSize::Default
     }
-}
-
-fn output_callback_capacity(
-    config: &StreamConfig,
-    sample_format: SampleFormat,
-    ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
-) -> Option<usize> {
-    let mut maximum = match config.buffer_size {
-        cpal::BufferSize::Fixed(frames) => Some(frames as usize),
-        cpal::BufferSize::Default => None,
-    };
-    for range in ranges.filter(|range| {
-        range.channels() == config.channels
-            && range.sample_format() == sample_format
-            && range.min_sample_rate() <= config.sample_rate
-            && config.sample_rate <= range.max_sample_rate()
-    }) {
-        match range.buffer_size() {
-            cpal::SupportedBufferSize::Range { max, .. } => {
-                maximum = Some(maximum.unwrap_or(0).max(*max as usize));
-            }
-            cpal::SupportedBufferSize::Unknown => return None,
-        }
-    }
-    maximum
 }
 
 /// Opaque owner token retained for exactly as long as an enqueued buffer.
@@ -1068,11 +1167,22 @@ impl SyncedPlayer {
     ) -> Result<Self, OpenError> {
         validate_output_format(&format)?;
         let device = config.device;
-        let (output_config, format, adaptation) = match config.output {
-            Some((output, Some(adapter))) => {
+        let (output, adapter) = match config.output {
+            Some(selected) => selected,
+            None => {
+                let preferred = device.default_output_config().map_err(|error| {
+                    OpenError::Backend(OutputBackendError::new(error.to_string()))
+                })?;
+                let output = negotiate_device_output(&device, &format, preferred, false)?;
+                (OutputSelection::Negotiated(output), None)
+            }
+        };
+        let output_config = output.config();
+        let (format, adaptation) = match adapter {
+            Some(adapter) => {
                 let rendered = AudioFormat {
-                    sample_rate: output.sample_rate(),
-                    channels: u8::try_from(output.channels())
+                    sample_rate: output_config.sample_rate(),
+                    channels: u8::try_from(output_config.channels())
                         .map_err(|_| OpenError::UnsupportedFormat)?,
                     ..format.clone()
                 };
@@ -1081,22 +1191,18 @@ impl SyncedPlayer {
                     source: format,
                     adapter: Mutex::new(adapter),
                 };
-                (output, rendered, Some(adaptation))
+                (rendered, Some(adaptation))
             }
-            Some((output, None)) => {
+            None => {
                 let channels = u16::from(format.channels);
-                if output.sample_rate() != format.sample_rate
-                    || (output.channels() != channels && (channels, output.channels()) != (1, 2))
+                if output_config.sample_rate() != format.sample_rate
+                    || (output_config.channels() != channels
+                        && (channels, output_config.channels()) != (1, 2))
                 {
                     return Err(OpenError::UnsupportedFormat);
                 }
-                (output, format, None)
+                (format, None)
             }
-            None => (
-                preflight_device_output_format(&device, &format)?,
-                format,
-                None,
-            ),
         };
         let buffer_size = match config.buffer_size {
             Some(frames) => cpal::BufferSize::Fixed(frames),
@@ -1138,10 +1244,16 @@ impl SyncedPlayer {
             scope,
         };
 
+        let output = match output {
+            OutputSelection::Explicit(config) => {
+                NegotiatedOutput::with_ranges(config, supported_output_configs(&device)?)
+            }
+            OutputSelection::Negotiated(output) => output,
+        };
         let diagnostics = SyncDiagnosticsReader::new(Arc::clone(&clock_sync));
         let stream = Self::build_stream(
             &device,
-            &output_config,
+            output,
             buffer_size,
             queue_clone,
             Arc::clone(&clock_sync),
@@ -1674,8 +1786,8 @@ impl SyncedPlayer {
 
     fn build_stream(
         device: &Device,
-        device_config: &cpal::SupportedStreamConfig,
-        buffer_size: cpal::BufferSize,
+        output: NegotiatedOutput,
+        buffer_size: BufferSize,
         queue: Arc<Mutex<PlaybackQueue>>,
         clock_sync: Arc<Mutex<ClockSync>>,
         format: AudioFormat,
@@ -1688,16 +1800,11 @@ impl SyncedPlayer {
             renderer,
             scope,
         } = outputs;
+        let device_config = output.config();
         let mut stream_config = device_config.config();
         stream_config.buffer_size = buffer_size;
         let mono_to_stereo = format.channels == 1 && stream_config.channels == 2;
-        cb_config.max_callback_frames = output_callback_capacity(
-            &stream_config,
-            device_config.sample_format(),
-            device
-                .supported_output_configs()
-                .map_err(|e| Error::Output(e.to_string()))?,
-        );
+        cb_config.max_callback_frames = output.callback_capacity(buffer_size);
 
         macro_rules! output_stream {
             ($sample:ty) => {{
@@ -2017,58 +2124,12 @@ mod tests {
                 SampleFormat::I16,
             ),
         ];
-        let selected = super::select_device_output_config(
-            &test_format(),
-            SampleFormat::F32,
-            candidates.into_iter(),
-        )
-        .expect("a nondefault sample format supports the requested rate and channels");
+        let selected =
+            super::select_device_output_config(&test_format(), SampleFormat::F32, &candidates)
+                .expect("a nondefault sample format supports the requested rate and channels");
         assert_eq!(selected.sample_rate(), 48_000);
         assert_eq!(selected.channels(), 2);
         assert_eq!(selected.sample_format(), SampleFormat::I16);
-    }
-
-    #[test]
-    fn output_callback_capacity_matches_actual_stream_and_unknown_bound() {
-        use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize as Buffer};
-        let range = |channels, format, min_rate, max_rate, buffer| {
-            cpal::SupportedStreamConfigRange::new(channels, min_rate, max_rate, buffer, format)
-        };
-        let config = StreamConfig {
-            channels: 2,
-            sample_rate: 44_100,
-            buffer_size: BufferSize::Fixed(512),
-        };
-        let known = Buffer::Range { min: 32, max: 2048 };
-        let ranges = [
-            range(1, SampleFormat::F32, 44_100, 48_000, Buffer::Unknown),
-            range(2, SampleFormat::I16, 44_100, 48_000, Buffer::Unknown),
-            range(2, SampleFormat::F32, 48_000, 96_000, Buffer::Unknown),
-            range(2, SampleFormat::F32, 44_100, 48_000, known),
-            range(
-                2,
-                SampleFormat::F32,
-                44_100,
-                44_100,
-                Buffer::Range { min: 32, max: 4096 },
-            ),
-        ];
-        assert_eq!(
-            super::output_callback_capacity(&config, SampleFormat::F32, ranges.into_iter()),
-            Some(4096)
-        );
-        assert_eq!(
-            super::output_callback_capacity(
-                &config,
-                SampleFormat::F32,
-                [
-                    range(2, SampleFormat::F32, 44_100, 48_000, known),
-                    range(2, SampleFormat::F32, 44_100, 48_000, Buffer::Unknown)
-                ]
-                .into_iter(),
-            ),
-            None
-        );
     }
 
     #[test]
@@ -4102,6 +4163,8 @@ mod tests {
 
 #[cfg(test)]
 mod callback_tests;
+#[cfg(test)]
+mod output_config_tests;
 
 // Temporary protocol experiment; not wired into the production player.
 #[cfg(test)]

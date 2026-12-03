@@ -69,6 +69,8 @@ libc = "0.2"
 cpal = { git = "https://github.com/shengyusi-SYS/cpal.git", rev = "211cfbc2d814c11225d4765b62ec0a76f08a11e3", features = ["realtime"] }
 
 [dev-dependencies]
+# Use a hermetic CPAL device to exercise the real stream opener and count capability queries.
+cpal = { git = "https://github.com/shengyusi-SYS/cpal.git", rev = "211cfbc2d814c11225d4765b62ec0a76f08a11e3", features = ["custom"] }
 tokio-test = "0.4"
 base64 = "0.22"
 env_logger = "0.11"
