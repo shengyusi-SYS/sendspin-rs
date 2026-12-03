@@ -194,7 +194,7 @@ pub enum OutputRouteObservation {
 pub enum StartState {
     /// No explicit presentation boundary is armed.
     Idle,
-    /// Callbacks must remain silent until this Zone timestamp.
+    /// Callbacks wait for this Zone timestamp and for release on deferred scopes.
     Armed {
         /// Frozen requested presentation boundary.
         start_at_zone_us: i64,
@@ -1331,6 +1331,20 @@ impl RendererOwner {
         RendererOperationOutcome::Applied
     }
 
+    /// Require explicit release before this scope can render media.
+    /// Call before arming or admitting PCM. While held, the worker can prepare
+    /// queued PCM and callbacks still report device timing.
+    pub fn defer_scheduled_start(&self, scope: PlayerScope) -> bool {
+        let owner = self.shared.state.lock();
+        owner.current.as_ref().is_some_and(|state| {
+            state.scope == scope
+                && state.accepting
+                && state.terminal_state == TerminalState::Open
+                && state.high_water_frames == 0
+                && state.control.defer_start()
+        })
+    }
+
     /// Arm one explicit Zone presentation boundary on an idle open scope.
     pub fn arm_scheduled_start(
         &self,
@@ -1354,6 +1368,19 @@ impl RendererOwner {
             // Only this non-RT owner retries interference with the device.
             std::thread::yield_now();
         }
+    }
+
+    /// Release the matching boundary on a deferred, open scope. Duplicate
+    /// releases of that boundary succeed while the scope remains open. A clear
+    /// before the boundary wins revokes its arm and release together.
+    pub fn release_scheduled_start(&self, scope: PlayerScope, start_at_zone_us: i64) -> bool {
+        let owner = self.shared.state.lock();
+        owner.current.as_ref().is_some_and(|state| {
+            state.scope == scope
+                && state.accepting
+                && state.terminal_state == TerminalState::Open
+                && state.control.release_start(start_at_zone_us)
+        })
     }
 
     /// Read the current scope's scheduled presentation state.

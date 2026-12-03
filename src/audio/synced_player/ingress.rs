@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 mod checkpoint;
 pub(crate) use checkpoint::{PublishedCheckpoint, SourcePosition};
 
-// Low flags and a 56-bit control version share the clear/start CAS.
+// Low flags and a 54-bit control version share the clear/start CAS.
 // Source identity is a separate u64 checkpoint written by the active reader.
 // These are scope-local engineering counters, not a proof of infinite lifetime.
-const EPOCH_SHIFT: u32 = 8;
-const LOWER_FIELDS: u64 = 255;
+const EPOCH_SHIFT: u32 = 10;
+const LOWER_FIELDS: u64 = (1 << EPOCH_SHIFT) - 1;
 const CALLBACK_ACTIVE: u64 = 1;
 const CALLBACK_DIRTY: u64 = 2;
 const REVOKED_CURRENT: u64 = 4;
@@ -23,6 +23,8 @@ const START_CLOSED: u64 = 64;
 // Only the callback already active at the first close may still consume.
 // Later silent callbacks must not postpone an already stable terminal snapshot.
 const CLOSED_CONSUMPTION_PENDING: u64 = 128;
+const START_DEFERRED: u64 = 256;
+const START_RELEASED: u64 = 512;
 
 fn closed_control(control: u64) -> u64 {
     let pending = if control & START_CLOSED == 0 && control & CALLBACK_ACTIVE != 0 {
@@ -50,6 +52,15 @@ impl View {
     }
     pub(crate) fn current_revoked(self) -> bool {
         self.0 & REVOKED_CURRENT != 0
+    }
+    pub(crate) fn closed(self) -> bool {
+        self.0 & START_CLOSED != 0
+    }
+    pub(crate) fn start_deferred(self) -> bool {
+        self.0 & START_DEFERRED != 0
+    }
+    pub(crate) fn start_held(self) -> bool {
+        self.0 & (START_DEFERRED | START_RELEASED) == START_DEFERRED
     }
 }
 
@@ -185,12 +196,12 @@ impl ControlGate {
             .checked_add(1)
             .expect("scope control version");
         assert!(
-            version < (1 << 56),
+            version < (1 << (u64::BITS - EPOCH_SHIFT)),
             "scope control version exhausted; versions must never be reused"
         );
         let mut flags = (observation.0 & LOWER_FIELDS) | notice;
         if clear && flags & START_WON == 0 {
-            flags &= !START_ARMED;
+            flags &= !(START_ARMED | START_RELEASED);
         }
         let next = (version << EPOCH_SHIFT) | flags;
         self.control
@@ -210,10 +221,20 @@ impl ControlGate {
 }
 
 impl ControlGate {
+    /// Serialized owner operation before arming or admitting any PCM.
+    pub(crate) fn defer_start(&self) -> bool {
+        self.control
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |control| {
+                (control & (START_CLOSED | START_ARMED | START_WON) == 0)
+                    .then_some(control | START_DEFERRED)
+            })
+            .is_ok()
+    }
+
     /// Serialized owner operation; interference is retried only by the owner.
     pub(crate) fn try_arm(&self, boundary: i64) -> Result<ScheduledArmOutcome, ()> {
         let view = self.view();
-        if view.0 & START_CLOSED != 0 {
+        if view.closed() {
             return Ok(ScheduledArmOutcome::Closed);
         }
         if view.callback_active() {
@@ -240,6 +261,20 @@ impl ControlGate {
             )
             .map(|_| ScheduledArmOutcome::Armed)
             .map_err(|_| ())
+    }
+
+    /// The owner protects the boundary from overwrite until its release CAS.
+    pub(crate) fn release_start(&self, boundary: i64) -> bool {
+        if self.boundary.load(Ordering::Relaxed) != boundary {
+            return false;
+        }
+        self.control
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |control| {
+                let deferred_open = control & (START_DEFERRED | START_CLOSED) == START_DEFERRED;
+                let scheduled = control & (START_ARMED | START_WON) != 0;
+                (deferred_open && scheduled).then_some(control | START_RELEASED)
+            })
+            .is_ok()
     }
 
     /// Read while holding the same owner serialization used by arm and clear.
@@ -282,7 +317,7 @@ impl ControlGate {
             if view.0 & START_WON != 0 {
                 return Err(self.boundary.load(Ordering::Relaxed));
             }
-            let next = closed_control(view.0) & !START_ARMED;
+            let next = closed_control(view.0) & !(START_ARMED | START_RELEASED);
             if self
                 .control
                 .compare_exchange(view.0, next, Ordering::AcqRel, Ordering::Acquire)
@@ -322,13 +357,14 @@ impl CallbackGuard<'_> {
     }
 
     /// ACTIVE prevents arm/clear/reanchor from changing the paired boundary.
-    /// Only close/cancel can defeat the single start CAS; that is closed output,
-    /// not generic contention silence or an invitation to retry on the device.
+    /// Once the callback admits source playback, only close/cancel can defeat
+    /// the single start CAS. The device does not retry against a closed scope.
     pub(crate) fn decide_start(&self, presentation: Option<i64>) -> ScheduledStartOutcome {
         let view = self.view();
-        if view.0 & START_CLOSED != 0 {
+        if view.closed() {
             return ScheduledStartOutcome::Closed;
         }
+        debug_assert!(!view.start_held(), "held callbacks bypass start selection");
         let boundary = self.gate.boundary.load(Ordering::Relaxed);
         if view.0 & START_WON != 0 {
             return ScheduledStartOutcome::Started {

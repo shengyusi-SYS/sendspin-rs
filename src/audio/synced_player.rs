@@ -1674,10 +1674,25 @@ impl SyncedPlayer {
         self.renderer.close(self.scope)
     }
 
+    /// Hold output for an explicit release. Call before arming or enqueueing
+    /// PCM. Returns whether the fresh open scope accepted the hold.
+    /// Processing hooks still receive silent buffers during the hold, with
+    /// their changes discarded for those buffers.
+    pub fn defer_scheduled_start(&self) -> bool {
+        self.renderer.defer_scheduled_start(self.scope)
+    }
+
     /// Arm an explicit Zone presentation timestamp for this scope.
     pub fn arm_scheduled_start(&self, start_at_zone_us: i64) -> ScheduledArmOutcome {
         self.renderer
             .arm_scheduled_start(self.scope, start_at_zone_us)
+    }
+
+    /// Release the deferred start with the same timestamp passed to arm.
+    /// Returns whether the current open scope accepted the release.
+    pub fn release_scheduled_start(&self, start_at_zone_us: i64) -> bool {
+        self.renderer
+            .release_scheduled_start(self.scope, start_at_zone_us)
     }
 
     /// Read the scheduled presentation state for this scope.

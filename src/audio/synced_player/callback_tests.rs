@@ -46,6 +46,7 @@ pub(super) struct Harness {
     owner: RendererOwner,
     scope: PlayerScope,
     queue: Arc<Mutex<PlaybackQueue>>,
+    gain_control: GainControl,
     static_delay_us: Arc<AtomicU64>,
 }
 
@@ -138,13 +139,14 @@ impl Harness {
         );
         let diagnostics = SyncDiagnosticsReader::new(clock.clone());
         let static_delay_us = Arc::new(AtomicU64::new(0));
+        let gain_control = GainControl::new(100, false);
         let (mut callback, worker) = make_output_callback::<f32>(
             queue.clone(),
             clock,
             format,
             CallbackConfig {
                 max_callback_frames,
-                gain_control: GainControl::new(100, false),
+                gain_control: gain_control.clone(),
                 process_callback,
                 static_delay_us: static_delay_us.clone(),
             },
@@ -167,6 +169,7 @@ impl Harness {
             owner,
             scope,
             queue,
+            gain_control,
             static_delay_us,
         }
     }
@@ -269,6 +272,89 @@ impl Harness {
         assert_eq!(self.diagnostics.snapshot().inserted_frames, 0);
         assert_eq!(self.diagnostics.snapshot().dropped_frames, 0);
     }
+}
+
+#[test]
+fn callback_deferred_start_preserves_pcm_until_matching_release() {
+    let mut h = Harness::configured(
+        1_000,
+        2,
+        RendererQueueLimits::new(25, 2, 25).unwrap(),
+        false,
+    );
+    let start_us = 1_000_000;
+    let source = OutputTimestampSource::DevicePresentation;
+    assert_eq!(h.owner.clear(h.scope), RendererOperationOutcome::Applied);
+    assert!(h.owner.defer_scheduled_start(h.scope));
+    {
+        let mut queue = h.queue.lock();
+        let publication = queue.publication.clone().unwrap();
+        let buffer = AudioBuffer {
+            timestamp: start_us,
+            samples: (1..=25)
+                .flat_map(|frame| [frame * 1024; 2])
+                .collect::<Vec<_>>()
+                .into(),
+            format: AudioFormat {
+                codec: Codec::Pcm,
+                sample_rate: 1_000,
+                channels: 2,
+                bit_depth: 32,
+                codec_header: None,
+            },
+        };
+        assert!(matches!(
+            queue.try_enqueue_prepared(&publication, &h.owner, h.scope, (buffer, None), 25),
+            Ok(EnqueueOutcome::Accepted { .. })
+        ));
+    }
+
+    // Report the device window and let the worker prepare the queued prefix.
+    h.now_us = 823_000;
+    assert_eq!(h.render(source, 167_000), (vec![0.0; 20], 0));
+    // The next window is already due, even though the scope is still unarmed.
+    assert_eq!(h.render(source, 167_000), (vec![0.0; 20], 0));
+    assert_eq!(h.owner.start_state(h.scope), Ok(StartState::Idle));
+    assert!(!h.owner.release_scheduled_start(h.scope, start_us));
+    assert_eq!(
+        h.owner.arm_scheduled_start(h.scope, start_us),
+        ScheduledArmOutcome::Armed
+    );
+    assert!(!h.owner.release_scheduled_start(h.scope, start_us + 1));
+    assert_eq!(h.render(source, 167_000), (vec![0.0; 20], 0));
+    assert_eq!(
+        h.owner.start_state(h.scope),
+        Ok(StartState::Armed {
+            start_at_zone_us: start_us
+        })
+    );
+    assert_eq!(h.owner.media_boundary_us(h.scope), Ok(None));
+    assert_eq!(h.owner.frame_presentation(h.scope), Ok(None));
+    let health = h.owner.health(h.scope).unwrap();
+    assert_eq!(health.queued_frames(), 25);
+    assert_eq!(health.underrun_frames(), 0);
+    assert_eq!(health.output_timestamps().device_presentation(), 3);
+    let window = h.owner.callback_window(h.scope).unwrap().unwrap();
+    assert_eq!(
+        window.next_presentation_at(),
+        h.origin + Duration::from_millis(1_020)
+    );
+
+    h.gain_control.set_linear_gain(0.5);
+    assert!(h.owner.release_scheduled_start(h.scope, start_us));
+    let (output, consumed) = h.render(source, 167_000);
+    // The hardware has passed the first 20 source frames. Release resumes at
+    // frame 21 under the usual late-start policy and uses the latest gain.
+    let expected: Vec<_> = (21..=25)
+        .flat_map(|frame| [frame as f32 / 4_194_304.0; 2])
+        .chain([0.0; 10])
+        .collect();
+    assert_eq!(output, expected);
+    assert_eq!(consumed, 25);
+    assert_eq!(h.owner.media_boundary_us(h.scope), Ok(Some(1_025_000)));
+    let first = h.owner.frame_presentation(h.scope).unwrap().unwrap();
+    assert_eq!(first.media_timestamp_us(), 1_020_000);
+    assert_eq!(first.presented_at(), window.next_presentation_at());
 }
 
 #[test]

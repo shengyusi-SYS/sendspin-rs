@@ -203,6 +203,7 @@ pub(super) struct Device {
     pcm: Vec<i32>,
     float: Vec<f32>,
     started: bool,
+    presented_media: bool,
     minimum_epoch: u64,
     last_generation: Option<u64>,
     min_latency: Option<Duration>,
@@ -311,6 +312,7 @@ pub(super) fn build(
         pcm: vec![0; samples],
         float: vec![0.0; samples],
         started: false,
+        presented_media: false,
         minimum_epoch: 0,
         last_generation: None,
         min_latency: None,
@@ -801,6 +803,8 @@ impl Device {
         self.last_timestamp = Some(timestamp.timestamp.playback);
         let callback = self.publication.control.begin_callback();
         let view = callback.view();
+        let start_held = view.start_held();
+        let source_open = open && !view.closed() && !start_held;
         if view.current_revoked() && view.epoch() > self.minimum_epoch {
             self.minimum_epoch = view.epoch();
             self.started = false;
@@ -856,7 +860,7 @@ impl Device {
         let mut leading_silence = 0usize;
         let mut late_frames = 0usize;
         if !self.started
-            && open
+            && source_open
             && ready
             && timing_valid
             && timing.is_some_and(|timing| timing.epoch == view.epoch())
@@ -899,7 +903,7 @@ impl Device {
         }
         let first_presentation =
             playback + Duration::from_secs_f64(leading_silence as f64 / f64::from(sample_rate));
-        let mut audible = open && self.started && ready;
+        let mut audible = source_open && self.started && ready;
         if audible {
             let presentation = match callback.decide_start(None) {
                 ScheduledStartOutcome::Waiting { start_at_zone_us } => timing
@@ -974,7 +978,7 @@ impl Device {
             })
         });
         self.reader.set_presentation(None, sample_rate, false);
-        if open && ready && timing_valid {
+        if source_open && ready && timing_valid {
             self.reader.retire_tail(
                 &mut self.pipe,
                 &callback,
@@ -1009,6 +1013,11 @@ impl Device {
         let mut output_offset = 0usize;
         let mut missing = 0u64;
         let target_gain = config.gain_control.gain();
+        if view.start_deferred() && !self.presented_media {
+            // Gain changes during preparation take effect on the first real
+            // output frame, including when release and gain change coincide.
+            self.gain = GainRamp::new(sample_rate, target_gain);
+        }
         for output in data.chunks_mut(self.float.len()) {
             let length = output.len();
             let usable = length / channels * channels;
@@ -1062,6 +1071,9 @@ impl Device {
             output_offset += usable / channels;
             if let Some(process) = &mut config.process_callback {
                 process(float);
+                if start_held {
+                    float.fill(0.0);
+                }
             }
             for (destination, sample) in output.iter_mut().zip(float.iter().copied()) {
                 *destination = T::from_sample(sample);
@@ -1092,6 +1104,7 @@ impl Device {
             self.reader.source_age_muted(),
             captured_at.checked_add(period * 2).unwrap_or(captured_at),
         );
+        self.presented_media |= origin_presentation.is_some();
         let feedback = origin.map(|source_cursor_us| Observation {
             delay_us,
             latency_floor: self.min_latency,
