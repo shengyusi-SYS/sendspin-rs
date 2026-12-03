@@ -680,6 +680,51 @@ fn callback_fallback_only_start_respects_future_boundary_and_remains_audible() {
 }
 
 #[test]
+fn callbacks_with_independent_device_rates_converge_on_the_same_media_timeline() {
+    const RATE: u32 = 44_100;
+    const NOMINAL_PERIOD_US: i64 = 10_000;
+    const DELAY_US: u64 = 167_000;
+    const TICKS: i64 = 750;
+    let source = OutputTimestampSource::DevicePresentation;
+
+    // Keep both rates inside the existing 2000 ppm soft-correction limit.
+    // Without correction the independent clocks diverge by about 9 ms here.
+    for other_period_us in [9_988, 10_012] {
+        let mut nominal = Harness::new(RATE);
+        let mut other = Harness::new(RATE);
+        nominal.warm(source);
+        other.warm(source);
+        let start_us = nominal.now_us;
+        let marker = |sample: f32| (sample * 2_097_152.0).round() as i64;
+        let mut residual_frames = 0;
+        for tick in 0..TICKS {
+            let nominal_time_us = tick * NOMINAL_PERIOD_US;
+            let other_time_us = tick * other_period_us;
+            nominal.now_us = start_us + nominal_time_us as u64;
+            other.now_us = start_us + other_time_us as u64;
+            let (nominal_pcm, nominal_consumed) = nominal.render(source, DELAY_US);
+            let (other_pcm, _) = other.render(source, DELAY_US);
+
+            assert_eq!(nominal_consumed, u64::from(RATE / 100));
+            assert!(other_pcm.iter().all(|sample| *sample > 0.0));
+            let expected_delta = (other_time_us - nominal_time_us) * i64::from(RATE) / 1_000_000;
+            residual_frames = marker(other_pcm[0]) - marker(nominal_pcm[0]) - expected_delta;
+        }
+        let other_evidence = other.diagnostics.snapshot();
+        if other_period_us > NOMINAL_PERIOD_US {
+            assert!(other_evidence.dropped_frames > other_evidence.inserted_frames);
+        } else {
+            assert!(other_evidence.inserted_frames > other_evidence.dropped_frames);
+        }
+        assert_eq!(other_evidence.underrun_frames, 0);
+        assert!(
+            residual_frames.abs() <= i64::from(RATE * 4 / 1_000),
+            "{other_period_us} µs period leaves {residual_frames} frames between outputs"
+        );
+    }
+}
+
+#[test]
 fn callback_actual_speed_stays_within_half_percent_over_150ms() {
     for rate in [44_100, 96_000] {
         for latency_us in [67_000, 267_000] {
