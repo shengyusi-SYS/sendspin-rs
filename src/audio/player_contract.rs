@@ -3,6 +3,7 @@
 
 use crate::audio::synced_player::ingress::ControlGate;
 use crate::audio::synced_player::output_callback::OutputCallbackControl;
+use crate::audio::synced_player::RetainedOutputStream;
 use cpal::traits::StreamTrait;
 use cpal::{DeviceId, OutputTimestampSource, Stream};
 #[cfg(test)]
@@ -285,13 +286,16 @@ pub enum TerminalWinner {
     ExplicitTeardown,
     /// Abort won before scheduled presentation began.
     PreStartAbort,
+    /// A media retirement request won the finalizer.
+    MediaRetirement,
 }
 
-/// Proof published after owned stream and preparation resources are released.
+/// Proof published after the finalizer finishes releasing or handing off resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalAck {
     stream_released: bool,
     callback_stopped: bool,
+    media_retired: bool,
 }
 
 impl TerminalAck {
@@ -304,6 +308,11 @@ impl TerminalAck {
     pub fn callback_stopped(self) -> bool {
         self.callback_stopped
     }
+
+    /// Whether the old media execution stopped and the intact stream was handed off.
+    pub fn media_retired(self) -> bool {
+        self.media_retired
+    }
 }
 
 /// Shared terminal state machine snapshot.
@@ -311,12 +320,12 @@ impl TerminalAck {
 pub enum TerminalState {
     /// No terminal request has won.
     Open,
-    /// One request is releasing the stream and preparation resources.
+    /// One request is releasing resources or handing off the output stream.
     Finalizing {
         /// The sole finalizer winner.
         winner: TerminalWinner,
     },
-    /// Owned resources have been released and the final ack is stable.
+    /// The resource disposition is complete and the final ack is stable.
     Finalized {
         /// The sole finalizer winner.
         winner: TerminalWinner,
@@ -330,14 +339,14 @@ pub enum TerminalState {
 pub struct TerminalFinalization {
     /// The request that won the finalizer.
     pub winner: TerminalWinner,
-    /// Ack published after stream release.
+    /// Ack published after finalization.
     pub ack: TerminalAck,
 }
 
 /// Typed outcome of a terminal request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalOutcome {
-    /// This caller won and dropped the scope-owned terminal resource.
+    /// This caller won the scope's finalization.
     Won(TerminalFinalization),
     /// This caller raced with the winner and waited for its ack.
     Lost(TerminalFinalization),
@@ -650,6 +659,7 @@ struct ScopeState {
     accepting: bool,
     terminal_state: TerminalState,
     terminal_waiters: usize,
+    release_requested: bool,
     control: Arc<ControlGate>,
 }
 
@@ -672,6 +682,7 @@ impl ScopeState {
             accepting: true,
             terminal_state: TerminalState::Open,
             terminal_waiters: 0,
+            release_requested: false,
             control: Arc::new(ControlGate::default()),
         }
     }
@@ -758,6 +769,35 @@ enum OwnedTerminalResource {
     Test(Box<dyn Send + 'static>),
 }
 
+fn release_terminal_resource(resource: Option<OwnedTerminalResource>) -> TerminalAck {
+    let resource_was_owned = resource.is_some();
+    match resource {
+        Some(OwnedTerminalResource::Stream { stream, callback }) => {
+            drop(stream);
+            drop(callback);
+        }
+        #[cfg(test)]
+        Some(OwnedTerminalResource::Test(resource)) => drop(resource),
+        None => {}
+    }
+    TerminalAck {
+        stream_released: resource_was_owned,
+        callback_stopped: resource_was_owned,
+        media_retired: false,
+    }
+}
+
+impl RetainedOutputStream {
+    /// Close this retained stream and return proof of synchronous CPAL release.
+    pub fn release(self) -> TerminalAck {
+        let Self { stream, callback } = self;
+        release_terminal_resource(Some(OwnedTerminalResource::Stream {
+            stream,
+            callback: Some(callback),
+        }))
+    }
+}
+
 struct Shared {
     state: Mutex<OwnerState>,
     finalized: Condvar,
@@ -775,8 +815,26 @@ struct Shared {
 
 enum FinalizeRequestOutcome {
     Terminal(TerminalOutcome),
+    Retained(TerminalFinalization, RetainedOutputStream),
     TerminalPending,
     BoundaryAlreadyWon { start_at_zone_us: i64 },
+}
+
+#[derive(Clone, Copy)]
+enum FinalizeRequest {
+    Teardown,
+    PreStartAbort,
+    Retire(Instant),
+}
+
+impl FinalizeRequest {
+    fn winner(self) -> TerminalWinner {
+        match self {
+            Self::Teardown => TerminalWinner::ExplicitTeardown,
+            Self::PreStartAbort => TerminalWinner::PreStartAbort,
+            Self::Retire(_) => TerminalWinner::MediaRetirement,
+        }
+    }
 }
 
 pub(crate) enum ActualTeardownOutcome {
@@ -905,13 +963,22 @@ impl RendererOwner {
 
     /// Access the control endpoint under the existing scope fence. The caller
     /// must return without waiting for the callback or calling the owner again.
-    #[allow(dead_code)]
     pub(crate) fn with_output_callback_control<T>(
         &self,
         scope: PlayerScope,
+        require_open: bool,
         use_control: impl FnOnce(&mut OutputCallbackControl) -> T,
     ) -> Option<T> {
         let mut owner = self.shared.state.lock();
+        if require_open
+            && owner.current.as_ref().is_none_or(|state| {
+                state.scope != scope
+                    || !state.accepting
+                    || state.terminal_state != TerminalState::Open
+            })
+        {
+            return None;
+        }
         let Some((
             resource_scope,
             OwnedTerminalResource::Stream {
@@ -1833,8 +1900,7 @@ impl RendererOwner {
     fn finalize_request<F>(
         &self,
         scope: PlayerScope,
-        requested: TerminalWinner,
-        pre_start_only: bool,
+        request: FinalizeRequest,
         clear_queue_on_open: bool,
         clear_armed_queue: F,
         #[cfg(test)] test_start_claim: Option<&dyn Fn() -> Result<(), i64>>,
@@ -1842,6 +1908,8 @@ impl RendererOwner {
     where
         F: FnOnce(),
     {
+        let requested = request.winner();
+        let pre_start_only = requested == TerminalWinner::PreStartAbort;
         let mut clear_armed_queue = Some(clear_armed_queue);
         let mut owner = self.shared.state.lock();
         let Some(state) = owner.current.as_mut() else {
@@ -1882,9 +1950,15 @@ impl RendererOwner {
                 state.accepting = false;
                 self.close_callback_telemetry();
                 state.terminal_state = TerminalState::Finalizing { winner: requested };
+                state.release_requested = state.fault.is_some();
             }
-            TerminalState::Finalizing { .. } => {
-                if clear_queue_on_open && requested == TerminalWinner::ExplicitTeardown {
+            TerminalState::Finalizing { winner } => {
+                if winner == TerminalWinner::MediaRetirement
+                    && requested != TerminalWinner::MediaRetirement
+                {
+                    state.release_requested = true;
+                }
+                if clear_queue_on_open && !pre_start_only {
                     clear_armed_queue
                         .take()
                         .expect("terminal queue reconciliation runs at most once")(
@@ -1925,7 +1999,7 @@ impl RendererOwner {
                 return FinalizeRequestOutcome::Terminal(outcome);
             }
         }
-        let terminal_resource = match owner.terminal_resource.take() {
+        let mut terminal_resource = match owner.terminal_resource.take() {
             Some((resource_scope, resource)) if resource_scope == scope => Some(resource),
             Some(other) => {
                 owner.terminal_resource = Some(other);
@@ -1933,7 +2007,7 @@ impl RendererOwner {
             }
             None => None,
         };
-        let preparation_resource = match owner.preparation_resource.take() {
+        let mut preparation_resource = match owner.preparation_resource.take() {
             Some((resource_scope, resource)) if resource_scope == scope => Some(resource),
             Some(other) => {
                 owner.preparation_resource = Some(other);
@@ -1943,54 +2017,93 @@ impl RendererOwner {
         };
         drop(owner);
 
-        let resource_was_owned = terminal_resource.is_some();
-        match terminal_resource {
-            Some(OwnedTerminalResource::Stream { stream, callback }) => {
-                drop(stream);
-                drop(callback);
+        if let (
+            FinalizeRequest::Retire(deadline),
+            Some(OwnedTerminalResource::Stream {
+                callback: Some(callback),
+                ..
+            }),
+        ) = (request, terminal_resource.as_mut())
+        {
+            let detached = callback.retire_until(deadline, || {
+                self.shared
+                    .state
+                    .lock()
+                    .current
+                    .as_ref()
+                    .is_none_or(|state| state.scope != scope || state.release_requested)
+            });
+            if detached {
+                drop(preparation_resource.take());
+                let mut owner = self.shared.state.lock();
+                let state = owner
+                    .current
+                    .as_mut()
+                    .expect("winning scope remains installed");
+                let finalization = (!state.release_requested)
+                    .then(|| {
+                        callback.publish_if_healthy(|| {
+                            let ack = TerminalAck {
+                                stream_released: false,
+                                callback_stopped: false,
+                                media_retired: true,
+                            };
+                            self.publish_finalization(state, requested, ack)
+                        })
+                    })
+                    .flatten();
+                if let Some(finalization) = finalization {
+                    let Some(OwnedTerminalResource::Stream {
+                        stream,
+                        callback: Some(callback),
+                    }) = terminal_resource.take()
+                    else {
+                        unreachable!("native stream still belongs to the retirement winner");
+                    };
+                    return FinalizeRequestOutcome::Retained(
+                        finalization,
+                        RetainedOutputStream { stream, callback },
+                    );
+                }
             }
-            #[cfg(test)]
-            Some(OwnedTerminalResource::Test(resource)) => drop(resource),
-            None => {}
         }
 
+        let ack = release_terminal_resource(terminal_resource);
         // The stream destructor stops its callback before the worker is joined.
         // A constructor may have installed only a worker; still release it, but
         // do not turn that into evidence that a stream/callback was owned.
         drop(preparation_resource);
 
-        let ack = TerminalAck {
-            stream_released: resource_was_owned,
-            callback_stopped: resource_was_owned,
-        };
         let mut owner = self.shared.state.lock();
         let state = owner
             .current
             .as_mut()
             .expect("winning scope remains installed");
-        let finalization = TerminalFinalization {
-            winner: requested,
-            ack,
-        };
-        state.terminal_state = TerminalState::Finalized {
-            winner: requested,
-            ack,
-        };
+        let finalization = self.publish_finalization(state, requested, ack);
+        FinalizeRequestOutcome::Terminal(TerminalOutcome::Won(finalization))
+    }
+
+    fn publish_finalization(
+        &self,
+        state: &mut ScopeState,
+        winner: TerminalWinner,
+        ack: TerminalAck,
+    ) -> TerminalFinalization {
+        state.terminal_state = TerminalState::Finalized { winner, ack };
         state.terminal = Some(match state.fault {
             Some(fault) => RendererTerminal::Faulted(fault),
-            None if requested == TerminalWinner::ExplicitTeardown => RendererTerminal::TornDown,
+            None if winner == TerminalWinner::ExplicitTeardown => RendererTerminal::TornDown,
             None => RendererTerminal::Closed,
         });
         self.shared.finalized.notify_all();
-        FinalizeRequestOutcome::Terminal(TerminalOutcome::Won(finalization))
+        TerminalFinalization { winner, ack }
     }
 
     /// Explicit teardown using the shared terminal path.
     pub fn teardown(&self, scope: PlayerScope) -> TerminalOutcome {
         match self.finalize_request(
             scope,
-            TerminalWinner::ExplicitTeardown,
-            false,
+            FinalizeRequest::Teardown,
             false,
             || {},
             #[cfg(test)]
@@ -2003,6 +2116,7 @@ impl RendererOwner {
             FinalizeRequestOutcome::BoundaryAlreadyWon { .. } => {
                 unreachable!("explicit teardown has no start precondition")
             }
+            FinalizeRequestOutcome::Retained(..) => unreachable!("teardown releases the stream"),
         }
     }
 
@@ -2016,8 +2130,7 @@ impl RendererOwner {
     {
         match self.finalize_request(
             scope,
-            TerminalWinner::ExplicitTeardown,
-            false,
+            FinalizeRequest::Teardown,
             true,
             clear_queue,
             #[cfg(test)]
@@ -2027,6 +2140,37 @@ impl RendererOwner {
             FinalizeRequestOutcome::TerminalPending => ActualTeardownOutcome::FinalizationPending,
             FinalizeRequestOutcome::BoundaryAlreadyWon { .. } => {
                 unreachable!("explicit teardown has no start precondition")
+            }
+            FinalizeRequestOutcome::Retained(..) => unreachable!("teardown releases the stream"),
+        }
+    }
+
+    pub(crate) fn retire_output_with_actual<F>(
+        &self,
+        scope: PlayerScope,
+        deadline: Instant,
+        clear_queue: F,
+    ) -> (TerminalOutcome, Option<RetainedOutputStream>)
+    where
+        F: FnOnce(),
+    {
+        match self.finalize_request(
+            scope,
+            FinalizeRequest::Retire(deadline),
+            true,
+            clear_queue,
+            #[cfg(test)]
+            None,
+        ) {
+            FinalizeRequestOutcome::Terminal(outcome) => (outcome, None),
+            FinalizeRequestOutcome::TerminalPending => {
+                (self.wait_for_claimed_terminal(scope), None)
+            }
+            FinalizeRequestOutcome::Retained(finalization, stream) => {
+                (TerminalOutcome::Won(finalization), Some(stream))
+            }
+            FinalizeRequestOutcome::BoundaryAlreadyWon { .. } => {
+                unreachable!("media retirement has no start precondition")
             }
         }
     }
@@ -2065,8 +2209,7 @@ impl RendererOwner {
     ) -> Result<TerminalOutcome, i64> {
         match self.finalize_request(
             scope,
-            TerminalWinner::PreStartAbort,
-            true,
+            FinalizeRequest::PreStartAbort,
             true,
             clear,
             Some(claim),
@@ -2076,6 +2219,9 @@ impl RendererOwner {
                 Err(start_at_zone_us)
             }
             FinalizeRequestOutcome::TerminalPending => unreachable!("pre-start abort waits"),
+            FinalizeRequestOutcome::Retained(..) => {
+                unreachable!("pre-start abort releases the stream")
+            }
         }
     }
 
@@ -2094,8 +2240,7 @@ impl RendererOwner {
     {
         match self.finalize_request(
             scope,
-            TerminalWinner::PreStartAbort,
-            true,
+            FinalizeRequest::PreStartAbort,
             true,
             clear_armed_queue,
             #[cfg(test)]
@@ -2115,6 +2260,9 @@ impl RendererOwner {
             }
             FinalizeRequestOutcome::TerminalPending => {
                 unreachable!("pre-start abort waits for existing finalization")
+            }
+            FinalizeRequestOutcome::Retained(..) => {
+                unreachable!("pre-start abort releases the stream")
             }
             FinalizeRequestOutcome::BoundaryAlreadyWon { start_at_zone_us } => {
                 PreStartAbortOutcome::BoundaryAlreadyWon { start_at_zone_us }

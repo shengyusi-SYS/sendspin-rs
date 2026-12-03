@@ -88,6 +88,26 @@ impl SoftwareOutputDevice {
         frames: usize,
         latency: Duration,
     ) -> Option<SoftwareOutputBlock> {
+        self.render_with_playback_time(stream, frames, |captured_at| captured_at + latency)
+    }
+
+    /// Run the callback with a target presentation time shared by software devices.
+    /// If the caller misses the target, the reported time follows actual callback time.
+    pub fn render_for_presentation_at(
+        &self,
+        stream: SoftwareOutputStreamId,
+        frames: usize,
+        playback_at: Instant,
+    ) -> Option<SoftwareOutputBlock> {
+        self.render_with_playback_time(stream, frames, |captured_at| playback_at.max(captured_at))
+    }
+
+    fn render_with_playback_time(
+        &self,
+        stream: SoftwareOutputStreamId,
+        frames: usize,
+        playback_time: impl FnOnce(Instant) -> Instant,
+    ) -> Option<SoftwareOutputBlock> {
         assert!(frames > 0);
         let stream = self.shared.streams.lock().open.get(&stream)?.upgrade()?;
         let mut stream = stream.lock();
@@ -105,16 +125,16 @@ impl SoftwareOutputDevice {
             )
         };
         let captured_at = Instant::now();
-        let callback_at = self.shared.stream_instant(captured_at);
+        let playback_at = playback_time(captured_at);
         callback(
             &mut data,
             &OutputCallbackInfo::new(OutputStreamTimestamp {
-                callback: callback_at,
-                playback: callback_at + latency,
+                callback: self.shared.stream_instant(captured_at),
+                playback: self.shared.stream_instant(playback_at),
             }),
         );
         Some(SoftwareOutputBlock {
-            playback_at: captured_at + latency,
+            playback_at,
             samples,
         })
     }

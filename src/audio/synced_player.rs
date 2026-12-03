@@ -6,7 +6,7 @@ use crate::audio::player_contract::{
     CallbackWindow, EnqueueOutcome, FramePresentation, OpenError, OutputBackendError, PlayerScope,
     PreStartAbortOutcome, RendererCapacitySnapshot, RendererHealthSnapshot,
     RendererOperationOutcome, RendererOwner, RendererQueueLimits, ScheduledArmOutcome,
-    ScheduledStartOutcome, StartState, TerminalOutcome,
+    ScheduledStartOutcome, StartState, TerminalFinalization, TerminalOutcome,
 };
 #[cfg(test)]
 use crate::audio::player_contract::{RendererCallbackPermit, RendererFault};
@@ -1085,6 +1085,63 @@ struct DevicePcmAdaptation {
     adapter: Mutex<Box<dyn PcmFormatAdapter>>,
 }
 
+/// A running native output with no media execution attached. Dropping this
+/// one-shot handle releases the physical stream.
+pub struct RetainedOutputStream {
+    // Implicit drop stops CPAL before destroying the control endpoints.
+    pub(crate) stream: Stream,
+    pub(crate) callback: output_callback::OutputCallbackControl,
+}
+
+impl RetainedOutputStream {
+    /// The originally selected device format, available without probing the device.
+    pub fn device_format(&self) -> &SupportedStreamConfig {
+        &self.callback.format.device
+    }
+}
+
+/// The previous renderer's final media boundary and the result of retiring it.
+pub enum OutputRetirement {
+    /// The callback returned its media execution and the preparation worker stopped.
+    Retained {
+        /// Last media boundary published by the old execution, in its stream clock.
+        media_boundary_us: Option<i64>,
+        /// The open stream for one compatible replacement.
+        stream: RetainedOutputStream,
+        /// Proof that the old media execution stopped.
+        finalization: TerminalFinalization,
+    },
+    /// This caller received no stream. The terminal proof describes any release.
+    Finalized {
+        /// Last media boundary published by the old execution, if available.
+        media_boundary_us: Option<i64>,
+        /// Final outcome from the shared terminal owner.
+        outcome: TerminalOutcome,
+    },
+}
+
+struct NativeOutputFormat {
+    device: SupportedStreamConfig,
+    buffer_size: BufferSize,
+    render_channels: u8,
+    max_callback_frames: Option<usize>,
+}
+
+impl NativeOutputFormat {
+    fn matches(
+        &self,
+        device: &SupportedStreamConfig,
+        buffer_size: BufferSize,
+        render_channels: u8,
+    ) -> bool {
+        self.device.channels() == device.channels()
+            && self.device.sample_rate() == device.sample_rate()
+            && self.device.sample_format() == device.sample_format()
+            && self.buffer_size == buffer_size
+            && self.render_channels == render_channels
+    }
+}
+
 impl SyncedPlayer {
     /// Create a new synced player using the provided clock sync and optional device.
     ///
@@ -1099,7 +1156,7 @@ impl SyncedPlayer {
         clock_sync: Arc<Mutex<ClockSync>>,
         config: SyncedPlayerConfig,
     ) -> Result<Self, OpenError> {
-        Self::build(format, clock_sync, config, None, None)
+        Self::build(format, clock_sync, config, None, None, None)
     }
 
     /// Create a player bound to a caller-owned renderer scope.
@@ -1114,7 +1171,36 @@ impl SyncedPlayer {
         renderer: RendererOwner,
         scope: PlayerScope,
     ) -> Result<Self, OpenError> {
-        Self::build(format, clock_sync, config, None, Some((renderer, scope)))
+        Self::build(
+            format,
+            clock_sync,
+            config,
+            None,
+            Some((renderer, scope)),
+            None,
+        )
+    }
+
+    /// Bind a retired output to a fresh renderer scope using its running stream.
+    /// The caller validates the retained route before handing it back. An omitted
+    /// device configuration or buffer request uses the retained stream's choice.
+    /// Failure releases the supplied stream.
+    pub fn rebind_with_renderer(
+        stream: RetainedOutputStream,
+        format: AudioFormat,
+        clock_sync: Arc<Mutex<ClockSync>>,
+        config: SyncedPlayerConfig,
+        renderer: RendererOwner,
+        scope: PlayerScope,
+    ) -> Result<Self, OpenError> {
+        Self::build(
+            format,
+            clock_sync,
+            config,
+            None,
+            Some((renderer, scope)),
+            Some(stream),
+        )
     }
 
     /// Create a player with a process callback for post-gain audio processing.
@@ -1157,7 +1243,7 @@ impl SyncedPlayer {
         config: SyncedPlayerConfig,
         callback: ProcessCallback,
     ) -> Result<Self, OpenError> {
-        Self::build(format, clock_sync, config, Some(callback), None)
+        Self::build(format, clock_sync, config, Some(callback), None, None)
     }
 
     fn build(
@@ -1166,17 +1252,22 @@ impl SyncedPlayer {
         config: SyncedPlayerConfig,
         process_callback: Option<ProcessCallback>,
         renderer_scope: Option<(RendererOwner, PlayerScope)>,
+        retained: Option<RetainedOutputStream>,
     ) -> Result<Self, OpenError> {
         validate_output_format(&format)?;
         let device = config.device;
         let (output, adapter) = match config.output {
             Some(selected) => selected,
             None => {
-                let preferred = device.default_output_config().map_err(|error| {
-                    OpenError::Backend(OutputBackendError::new(error.to_string()))
-                })?;
-                let output = negotiate_device_output(&device, &format, preferred, false)?;
-                (OutputSelection::Negotiated(output), None)
+                if let Some(stream) = &retained {
+                    (OutputSelection::Explicit(*stream.device_format()), None)
+                } else {
+                    let preferred = device.default_output_config().map_err(|error| {
+                        OpenError::Backend(OutputBackendError::new(error.to_string()))
+                    })?;
+                    let output = negotiate_device_output(&device, &format, preferred, false)?;
+                    (OutputSelection::Negotiated(output), None)
+                }
             }
         };
         let output_config = output.config();
@@ -1206,9 +1297,10 @@ impl SyncedPlayer {
                 (format, None)
             }
         };
-        let buffer_size = match config.buffer_size {
-            Some(frames) => cpal::BufferSize::Fixed(frames),
-            None => default_buffer_size(output_config.sample_rate()),
+        let buffer_size = match (config.buffer_size, &retained) {
+            (Some(frames), _) => BufferSize::Fixed(frames),
+            (None, Some(stream)) => stream.callback.format.buffer_size,
+            (None, None) => default_buffer_size(output_config.sample_rate()),
         };
 
         let queue = Arc::new(Mutex::new(PlaybackQueue::new()));
@@ -1234,7 +1326,7 @@ impl SyncedPlayer {
             }
         };
 
-        let cb_config = CallbackConfig {
+        let mut cb_config = CallbackConfig {
             max_callback_frames: None,
             gain_control: gain.clone(),
             process_callback,
@@ -1246,25 +1338,52 @@ impl SyncedPlayer {
             scope,
         };
 
-        let output = match output {
-            OutputSelection::Explicit(config) => {
-                NegotiatedOutput::with_ranges(config, supported_output_configs(&device)?)
-            }
-            OutputSelection::Negotiated(output) => output,
-        };
         let diagnostics = SyncDiagnosticsReader::new(Arc::clone(&clock_sync));
-        let (stream, callback_control) = Self::build_stream(
-            &device,
-            output,
-            buffer_size,
-            queue_clone,
-            Arc::clone(&clock_sync),
-            format_clone,
-            cb_config,
-            callback_outputs,
-            diagnostics.clone(),
-        )
-        .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+        let (stream, callback_control, replacement) = if let Some(retained) = retained {
+            let native = &retained.callback.format;
+            if !native.matches(output_config, buffer_size, format.channels) {
+                return Err(OpenError::UnsupportedFormat);
+            }
+            retained
+                .callback
+                .check_for_error()
+                .map_err(OpenError::Backend)?;
+            cb_config.max_callback_frames = native.max_callback_frames;
+            let callback = prepare_output_execution(
+                queue_clone,
+                clock_sync,
+                format_clone,
+                cb_config,
+                &callback_outputs,
+                diagnostics.clone(),
+            )
+            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+            (
+                retained.stream,
+                retained.callback,
+                Some((Box::new(callback), callback_outputs)),
+            )
+        } else {
+            let output = match output {
+                OutputSelection::Explicit(config) => {
+                    NegotiatedOutput::with_ranges(config, supported_output_configs(&device)?)
+                }
+                OutputSelection::Negotiated(output) => output,
+            };
+            let (stream, callback) = Self::build_stream(
+                &device,
+                output,
+                buffer_size,
+                queue_clone,
+                clock_sync,
+                format_clone,
+                cb_config,
+                callback_outputs,
+                diagnostics.clone(),
+            )
+            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+            (stream, callback, None)
+        };
         if renderer.attach_prepared_output_stream(scope, stream, callback_control)
             != RendererOperationOutcome::Applied
         {
@@ -1273,7 +1392,16 @@ impl SyncedPlayer {
                 "renderer rejected opened stream ownership",
             )));
         }
-        match renderer.start_output_stream(scope) {
+        let started = match replacement {
+            Some((callback, outputs)) => renderer
+                .with_output_callback_control(scope, true, |control| {
+                    control.install(callback, outputs)?;
+                    Ok(RendererOperationOutcome::Applied)
+                })
+                .unwrap_or(Ok(RendererOperationOutcome::Closed)),
+            None => renderer.start_output_stream(scope),
+        };
+        match started {
             Ok(RendererOperationOutcome::Applied) => {}
             Ok(_) => {
                 let _ = renderer.teardown(scope);
@@ -1714,6 +1842,34 @@ impl SyncedPlayer {
         teardown_with_queue(&self.renderer, self.scope, &self.queue)
     }
 
+    /// Close this execution and retain its running stream after the callback
+    /// returns the previous execution by `deadline`. On timeout or device fault,
+    /// the same terminal finalizer releases the stream instead. Native shutdown
+    /// and worker cleanup may finish after the deadline.
+    pub fn retire_output(&self, deadline: Instant) -> OutputRetirement {
+        let boundary = self.renderer.media_boundary_publisher(self.scope).ok();
+        let mut queue = self.queue.lock();
+        // The finalizer consumes this closure at the claim or before waiting on
+        // a competing claim. That releases the queue before the worker is joined.
+        let (outcome, stream) =
+            self.renderer
+                .retire_output_with_actual(self.scope, deadline, move || queue.clear());
+        let media_boundary_us = boundary.and_then(|boundary| boundary.read());
+        match stream {
+            Some(stream) => OutputRetirement::Retained {
+                media_boundary_us,
+                stream,
+                finalization: outcome
+                    .finalization()
+                    .expect("retained stream is finalized"),
+            },
+            None => OutputRetirement::Finalized {
+                media_boundary_us,
+                outcome,
+            },
+        }
+    }
+
     /// Return the configured audio format.
     pub fn format(&self) -> &AudioFormat {
         &self.format
@@ -1820,24 +1976,25 @@ impl SyncedPlayer {
         stream_config.buffer_size = buffer_size;
         let mono_to_stereo = format.channels == 1 && stream_config.channels == 2;
         cb_config.max_callback_frames = output.callback_capacity(buffer_size);
+        let native = NativeOutputFormat {
+            device: *device_config,
+            buffer_size,
+            render_channels: format.channels,
+            max_callback_frames: cb_config.max_callback_frames,
+        };
 
         macro_rules! output_stream {
             ($sample:ty) => {{
-                let (callback, worker) = make_output_callback(
+                let callback = prepare_output_execution(
                     queue,
                     clock_sync,
                     format,
                     cb_config,
-                    outputs.renderer.clone(),
-                    scope,
+                    &outputs,
                     diagnostics,
                 )?;
-                let resource = worker.spawn()?;
                 let renderer_for_preparation = outputs.renderer.clone();
-                renderer_for_preparation
-                    .attach_preparation_resource(scope, Box::new(resource))
-                    .map_err(|_| Error::Output("renderer rejected preparation ownership".into()))?;
-                let (mut slot, control) = output_callback::slot(callback, outputs);
+                let (mut slot, control) = output_callback::slot(callback, outputs, native);
                 let errors = Arc::clone(&control.errors);
                 let result = build_prepared_output_stream(
                     device,
@@ -1959,6 +2116,30 @@ impl PreparedOutputCallback {
             self.scope,
         );
     }
+}
+
+fn prepare_output_execution(
+    queue: Arc<Mutex<PlaybackQueue>>,
+    clock_sync: Arc<Mutex<ClockSync>>,
+    format: AudioFormat,
+    config: CallbackConfig,
+    outputs: &CallbackOutputs,
+    diagnostics: SyncDiagnosticsReader,
+) -> Result<PreparedOutputCallback, Error> {
+    let (callback, worker) = make_output_callback(
+        queue,
+        clock_sync,
+        format,
+        config,
+        outputs.renderer.clone(),
+        outputs.scope,
+        diagnostics,
+    )?;
+    outputs
+        .renderer
+        .attach_preparation_resource(outputs.scope, Box::new(worker.spawn()?))
+        .map_err(|_| Error::Output("renderer rejected preparation ownership".into()))?;
+    Ok(callback)
 }
 
 fn make_output_callback(
