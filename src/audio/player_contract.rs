@@ -439,6 +439,39 @@ impl RendererCapacitySnapshot {
     }
 }
 
+/// The physical output's most recently requested buffer. Demand is available
+/// even on hosts that cannot measure its presentation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackObservation {
+    pub(crate) frames: usize,
+    pub(crate) sample_rate: u32,
+    pub(crate) window: Option<CallbackWindow>,
+}
+
+impl CallbackObservation {
+    /// Frames requested by the device in its own sample-rate domain.
+    pub fn frames(self) -> usize {
+        self.frames
+    }
+
+    /// Duration consumed by this callback.
+    pub fn period(self) -> Duration {
+        Duration::from_secs_f64(self.frames as f64 / f64::from(self.sample_rate))
+    }
+
+    /// Corresponding demand at another rate, rounded up to whole frames.
+    pub fn frames_at_rate(self, rate: u32) -> usize {
+        let frames =
+            (self.frames as u128 * u128::from(rate)).div_ceil(u128::from(self.sample_rate));
+        usize::try_from(frames).unwrap_or(usize::MAX)
+    }
+
+    /// Device-measured timing when the callback supplied a valid observation.
+    pub fn window(self) -> Option<CallbackWindow> {
+        self.window
+    }
+}
+
 /// The next callback window estimated from one actual device callback, even
 /// while silent. Hosts must assess freshness and leave time for preparation;
 /// callback scheduling jitter can move the next actual deadline.
@@ -651,7 +684,7 @@ struct ScopeState {
     consumed_frames: Arc<AtomicU64>,
     media_boundary: Arc<MediaBoundary>,
     frame_presentation: Option<(u64, FramePresentation)>,
-    callback_window: Option<CallbackWindow>,
+    callback: Option<CallbackObservation>,
     selected_callback_start: Option<CallbackWindow>,
     last_boundary: Option<i64>,
     fault: Option<RendererFault>,
@@ -674,7 +707,7 @@ impl ScopeState {
             consumed_frames: Arc::new(AtomicU64::new(0)),
             media_boundary: Arc::new(MediaBoundary::default()),
             frame_presentation: None,
-            callback_window: None,
+            callback: None,
             selected_callback_start: None,
             last_boundary: None,
             fault: None,
@@ -1701,19 +1734,29 @@ impl RendererOwner {
         &self,
         scope: PlayerScope,
     ) -> Result<Option<CallbackWindow>, RendererOperationOutcome> {
+        Ok(self
+            .callback_observation(scope)?
+            .and_then(CallbackObservation::window))
+    }
+
+    /// Latest callback demand and its optional device timing for this open scope.
+    pub fn callback_observation(
+        &self,
+        scope: PlayerScope,
+    ) -> Result<Option<CallbackObservation>, RendererOperationOutcome> {
         let owner = self.shared.state.lock();
         let state = owner
             .current
             .as_ref()
             .filter(|state| state.scope == scope)
             .ok_or(RendererOperationOutcome::StaleScope)?;
-        Ok(state.accepting.then_some(state.callback_window).flatten())
+        Ok(state.accepting.then_some(state.callback).flatten())
     }
 
-    pub(crate) fn publish_callback_window(
+    pub(crate) fn publish_callback_observation(
         &self,
         scope: PlayerScope,
-        window: Option<CallbackWindow>,
+        callback: CallbackObservation,
     ) {
         let mut owner = self.shared.state.lock();
         if let Some(state) = owner
@@ -1721,7 +1764,7 @@ impl RendererOwner {
             .as_mut()
             .filter(|state| state.scope == scope && state.accepting)
         {
-            state.callback_window = window;
+            state.callback = (callback.frames > 0 && callback.sample_rate > 0).then_some(callback);
         }
     }
 
@@ -1744,7 +1787,7 @@ impl RendererOwner {
             return Err(RendererOperationOutcome::Closed);
         }
         if window.scope != scope
-            || state.callback_window != Some(window)
+            || state.callback.and_then(CallbackObservation::window) != Some(window)
             || state.consumed_frames.load(Ordering::Acquire) != 0
             || matches!(state.control.start_state(), StartState::BoundaryWon { .. })
         {

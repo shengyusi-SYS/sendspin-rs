@@ -3,10 +3,10 @@
 
 use crate::audio::gain::{GainControl, GainRamp};
 use crate::audio::player_contract::{
-    CallbackWindow, EnqueueOutcome, FramePresentation, OpenError, OutputBackendError, PlayerScope,
-    PreStartAbortOutcome, RendererCapacitySnapshot, RendererHealthSnapshot,
-    RendererOperationOutcome, RendererOwner, RendererQueueLimits, ScheduledArmOutcome,
-    ScheduledStartOutcome, StartState, TerminalFinalization, TerminalOutcome,
+    CallbackObservation, CallbackWindow, EnqueueOutcome, FramePresentation, OpenError,
+    OutputBackendError, PlayerScope, PreStartAbortOutcome, RendererCapacitySnapshot,
+    RendererHealthSnapshot, RendererOperationOutcome, RendererOwner, RendererQueueLimits,
+    ScheduledArmOutcome, ScheduledStartOutcome, StartState, TerminalFinalization, TerminalOutcome,
 };
 #[cfg(test)]
 use crate::audio::player_contract::{RendererCallbackPermit, RendererFault};
@@ -893,8 +893,8 @@ fn classify_output_timestamp(
     CallbackTimestampObservation {
         timestamp,
         source,
-        monotonic_violation: previous_playback
-            .is_some_and(|previous| timestamp.playback <= previous),
+        monotonic_violation: source != cpal::OutputTimestampSource::MonotonicFallback
+            && previous_playback.is_some_and(|previous| timestamp.playback <= previous),
     }
 }
 
@@ -1784,6 +1784,13 @@ impl SyncedPlayer {
         self.renderer.callback_window(self.scope)
     }
 
+    /// Physical buffer demand and, when measured, its presentation window.
+    pub fn callback_observation(
+        &self,
+    ) -> Result<Option<CallbackObservation>, RendererOperationOutcome> {
+        self.renderer.callback_observation(self.scope)
+    }
+
     /// Read committed consumption without waiting for timestamp telemetry.
     pub fn media_boundary_us(&self) -> Result<Option<i64>, RendererOperationOutcome> {
         self.renderer.media_boundary_us(self.scope)
@@ -2397,7 +2404,7 @@ mod tests {
         assert!(!first_observation.monotonic_violation);
 
         for (timestamp, source, expected_violation) in [
-            (equal, cpal::OutputTimestampSource::MonotonicFallback, true),
+            (equal, cpal::OutputTimestampSource::MonotonicFallback, false),
             (earlier, cpal::OutputTimestampSource::Unspecified, true),
             (
                 later,

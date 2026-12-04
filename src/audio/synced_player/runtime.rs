@@ -465,7 +465,7 @@ impl Worker {
         let sync = sync_arc.try_lock();
         let mut latest_diagnostics = None;
         let mut latest_presentation = None;
-        let mut latest_callback_window = None;
+        let mut latest_callback = None;
         let visible = self.events.slots();
         for _ in 0..visible {
             let Ok(mut event) = self.events.pop() else {
@@ -473,7 +473,11 @@ impl Worker {
             };
             // Physical callback timing belongs to the scope, independent of a
             // media generation or an initialized source timeline.
-            latest_callback_window = Some(event.callback_window);
+            latest_callback = Some(CallbackObservation {
+                frames: event.diagnostics.callback_frames,
+                sample_rate: event.diagnostics.sample_rate,
+                window: event.callback_window,
+            });
             if event.diagnostics.generation != self.generation {
                 // A delayed event can still report telemetry, but cannot supply
                 // the new generation's startup latency or correction history.
@@ -510,8 +514,9 @@ impl Worker {
             self.owner
                 .publish_frame_presentation(self.scope, epoch, frame);
         }
-        if let Some(window) = latest_callback_window {
-            self.owner.publish_callback_window(self.scope, window);
+        if let Some(callback) = latest_callback {
+            self.owner
+                .publish_callback_observation(self.scope, callback);
         }
         if !self.owner.needs_terminal_check(self.scope) {
             if let Some(sync) = sync.as_deref() {
@@ -800,7 +805,6 @@ impl Device {
         let timestamp = classify_output_timestamp(timestamp, timestamp_source, self.last_timestamp);
         let open =
             owner.try_callback_telemetry(scope, timestamp.source, timestamp.monotonic_violation);
-        self.last_timestamp = Some(timestamp.timestamp.playback);
         let callback = self.publication.control.begin_callback();
         let view = callback.view();
         let start_held = view.start_held();
@@ -823,7 +827,8 @@ impl Device {
             }
             observation.generation = timing.generation;
         }
-        let measured = (timestamp.source != cpal::OutputTimestampSource::MonotonicFallback
+        let measured = (!timestamp.monotonic_violation
+            && timestamp.source != cpal::OutputTimestampSource::MonotonicFallback
             && timestamp.timestamp.playback >= timestamp.timestamp.callback)
             .then(|| {
                 timestamp
@@ -832,6 +837,7 @@ impl Device {
                     .duration_since(timestamp.timestamp.callback)
             });
         if let Some(measured) = measured {
+            self.last_timestamp = Some(timestamp.timestamp.playback);
             self.min_latency = Some(
                 self.min_latency
                     .map_or(measured, |floor| floor.min(measured)),
@@ -954,8 +960,7 @@ impl Device {
             age_config,
             timing_valid
                 && timing.is_some_and(|timing| timing.source_age_trusted)
-                && measured.is_some()
-                && !timestamp.monotonic_violation,
+                && measured.is_some(),
         );
         if !audible
             || frames == 0
@@ -1121,21 +1126,17 @@ impl Device {
         drop(callback);
         let _ = self.events.push(Event {
             control_epoch: view.epoch(),
-            callback_window: measured
-                .filter(|_| frames > 0 && !timestamp.monotonic_violation)
-                .and_then(|latency| {
-                    Some(CallbackWindow {
-                        scope,
-                        observed_at: captured_at,
-                        next_callback_at: captured_at.checked_add(period)?,
-                        next_presentation_at: captured_at
-                            .checked_add(latency)?
-                            .checked_add(period)?,
-                        period,
-                        timestamp_source: timestamp.source,
-                    })
-                }),
-            presentation_source: (!timestamp.monotonic_violation).then_some(timestamp.source),
+            callback_window: measured.filter(|_| frames > 0).and_then(|latency| {
+                Some(CallbackWindow {
+                    scope,
+                    observed_at: captured_at,
+                    next_callback_at: captured_at.checked_add(period)?,
+                    next_presentation_at: captured_at.checked_add(latency)?.checked_add(period)?,
+                    period,
+                    timestamp_source: timestamp.source,
+                })
+            }),
+            presentation_source: measured.map(|_| timestamp.source),
             diagnostics: *observation,
             feedback,
             playback_delta,

@@ -705,6 +705,33 @@ fn callback_fallback_does_not_create_correction_or_poison_recovery() {
 }
 
 #[test]
+fn callback_keeps_playing_through_repeated_and_regressing_presentation() {
+    let mut h = Harness::new(48_000);
+    let device = OutputTimestampSource::DevicePresentation;
+    h.warm(device);
+    let last_presentation = h.now_us - 10_000 + 167_000;
+    let (audio, _) = h.render(OutputTimestampSource::MonotonicFallback, 0);
+    assert!(audio.iter().all(|sample| *sample > 0.0));
+    let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
+    assert_eq!(callback.frames(), 480);
+    assert_eq!(callback.frames_at_rate(384_000), 3_840);
+    assert!(callback.window().is_none());
+    for playback in [last_presentation, last_presentation - 1_000] {
+        let (audio, consumed) = h.render(device, playback - h.now_us);
+        assert!(audio.iter().all(|sample| *sample > 0.0));
+        assert_eq!(consumed, h.frames as u64);
+        let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
+        assert_eq!(callback.frames(), 480);
+        assert!(callback.window().is_none());
+        assert_eq!(h.diagnostics.snapshot().raw_error_us, None);
+    }
+    let (audio, _) = h.render(device, 167_000);
+    assert!(audio.iter().all(|sample| *sample > 0.0));
+    assert!(h.owner.callback_window(h.scope).unwrap().is_some());
+    assert!(h.diagnostics.snapshot().raw_error_us.is_some());
+}
+
+#[test]
 fn callback_fallback_suspends_active_correction_without_rewarming() {
     for rate in [44_100, 96_000] {
         let mut h = Harness::new(rate);
