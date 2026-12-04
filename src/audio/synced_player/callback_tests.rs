@@ -709,22 +709,32 @@ fn callback_keeps_playing_through_repeated_and_regressing_presentation() {
     let mut h = Harness::new(48_000);
     let device = OutputTimestampSource::DevicePresentation;
     h.warm(device);
+    // The harness normally advances by 10 ms. Drive these larger callbacks on
+    // their actual 50 ms device cadence, including when timing is unavailable.
+    let start = h.now_us;
+    h.frames = 2_400;
     let last_presentation = h.now_us - 10_000 + 167_000;
-    let (audio, _) = h.render(OutputTimestampSource::MonotonicFallback, 0);
+    let (audio, consumed) = h.render(OutputTimestampSource::MonotonicFallback, 0);
     assert!(audio.iter().all(|sample| *sample > 0.0));
+    assert_eq!(consumed, h.frames as u64);
     let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
-    assert_eq!(callback.frames(), 480);
-    assert_eq!(callback.frames_at_rate(384_000), 3_840);
+    assert_eq!(callback.frames(), 2_400);
+    assert_eq!(callback.frames_at_rate(384_000), 19_200);
     assert!(callback.window().is_none());
-    for playback in [last_presentation, last_presentation - 1_000] {
+    for (elapsed, playback) in [
+        (50_000, last_presentation),
+        (100_000, last_presentation - 1_000),
+    ] {
+        h.now_us = start + elapsed;
         let (audio, consumed) = h.render(device, playback - h.now_us);
         assert!(audio.iter().all(|sample| *sample > 0.0));
         assert_eq!(consumed, h.frames as u64);
         let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
-        assert_eq!(callback.frames(), 480);
+        assert_eq!(callback.frames(), 2_400);
         assert!(callback.window().is_none());
         assert_eq!(h.diagnostics.snapshot().raw_error_us, None);
     }
+    h.now_us = start + 150_000;
     let (audio, _) = h.render(device, 167_000);
     assert!(audio.iter().all(|sample| *sample > 0.0));
     assert!(h.owner.callback_window(h.scope).unwrap().is_some());
