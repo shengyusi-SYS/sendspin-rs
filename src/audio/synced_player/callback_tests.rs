@@ -705,6 +705,50 @@ fn callback_fallback_does_not_create_correction_or_poison_recovery() {
 }
 
 #[test]
+fn callback_observation_keeps_peak_between_worker_turns() {
+    let mut h = Harness::configured(
+        1_000,
+        2,
+        RendererQueueLimits::new(64, 2, 64).unwrap(),
+        false,
+    );
+    let mut render = |frames: usize, elapsed_ms: u64| {
+        let mut data = [0.0; 64];
+        let callback = StreamInstant::from_nanos(elapsed_ms * 1_000_000);
+        let captured_at = h.origin + Duration::from_millis(elapsed_ms);
+        h.callback.render(
+            &mut data[..frames * 2],
+            OutputStreamTimestamp {
+                callback,
+                playback: callback + Duration::from_millis(10),
+            },
+            OutputTimestampSource::DevicePresentation,
+            None,
+            captured_at,
+        );
+        captured_at
+    };
+
+    render(32, 0);
+    let observed_at = render(8, 32);
+    h.worker.step(observed_at);
+    let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
+    assert_eq!(callback.frames(), 8);
+    assert_eq!(callback.frames_at_rate(2_000), 16);
+    assert_eq!(callback.period(), Duration::from_millis(8));
+    assert_eq!(callback.window().unwrap().observed_at(), observed_at);
+    assert_eq!(callback.peak_frames(), 32);
+
+    let observed_at = render(4, 40);
+    h.worker.step(observed_at);
+    let callback = h.owner.callback_observation(h.scope).unwrap().unwrap();
+    assert_eq!(callback.frames(), 4);
+    assert_eq!(callback.period(), Duration::from_millis(4));
+    assert_eq!(callback.window().unwrap().observed_at(), observed_at);
+    assert_eq!(callback.peak_frames(), 32);
+}
+
+#[test]
 fn callback_keeps_playing_through_repeated_and_regressing_presentation() {
     let mut h = Harness::new(48_000);
     let device = OutputTimestampSource::DevicePresentation;

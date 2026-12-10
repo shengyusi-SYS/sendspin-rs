@@ -439,19 +439,25 @@ impl RendererCapacitySnapshot {
     }
 }
 
-/// The physical output's most recently requested buffer. Demand is available
-/// even on hosts that cannot measure its presentation time.
+/// The physical output's latest callback demand and peak demand for its binding.
+/// Demand is available even on hosts that cannot measure presentation time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackObservation {
     pub(crate) frames: usize,
+    pub(crate) peak_frames: usize,
     pub(crate) sample_rate: u32,
     pub(crate) window: Option<CallbackWindow>,
 }
 
 impl CallbackObservation {
-    /// Frames requested by the device in its own sample-rate domain.
+    /// Frames requested by the latest callback at the device's sample rate.
     pub fn frames(self) -> usize {
         self.frames
+    }
+
+    /// Largest frame request in this output binding through the latest observed callback.
+    pub fn peak_frames(self) -> usize {
+        self.peak_frames
     }
 
     /// Duration consumed by this callback.
@@ -1739,7 +1745,7 @@ impl RendererOwner {
             .and_then(CallbackObservation::window))
     }
 
-    /// Latest callback demand and its optional device timing for this open scope.
+    /// Latest and peak callback demands with optional timing for the latest callback.
     pub fn callback_observation(
         &self,
         scope: PlayerScope,

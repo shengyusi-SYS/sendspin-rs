@@ -182,6 +182,7 @@ impl TimingMailbox {
 pub(super) struct Event {
     control_epoch: u64,
     callback_window: Option<CallbackWindow>,
+    peak_callback_frames: usize,
     presentation_source: Option<cpal::OutputTimestampSource>,
     diagnostics: SyncDiagnosticsSnapshot,
     feedback: Option<Observation>,
@@ -209,6 +210,7 @@ pub(super) struct Device {
     min_latency: Option<Duration>,
     last_latency: Option<Duration>,
     last_timestamp: Option<cpal::StreamInstant>,
+    peak_callback_frames: usize,
     observation: SyncDiagnosticsSnapshot,
     gain: GainRamp,
 }
@@ -318,6 +320,7 @@ pub(super) fn build(
         min_latency: None,
         last_latency: None,
         last_timestamp: None,
+        peak_callback_frames: 0,
         observation: SyncDiagnosticsSnapshot {
             sample_rate: format.sample_rate,
             ..Default::default()
@@ -475,6 +478,7 @@ impl Worker {
             // media generation or an initialized source timeline.
             latest_callback = Some(CallbackObservation {
                 frames: event.diagnostics.callback_frames,
+                peak_frames: event.peak_callback_frames,
                 sample_rate: event.diagnostics.sample_rate,
                 window: event.callback_window,
             });
@@ -759,6 +763,7 @@ impl Device {
     ) {
         let channels = self.publication.channels;
         let frames = data.len() / channels;
+        self.peak_callback_frames = self.peak_callback_frames.max(frames);
         let sample_rate = self.observation.sample_rate;
         let previous_capture = self.observation.captured_at;
         let previous_period = Duration::from_secs_f64(
@@ -1136,6 +1141,7 @@ impl Device {
                     timestamp_source: timestamp.source,
                 })
             }),
+            peak_callback_frames: self.peak_callback_frames,
             presentation_source: measured.map(|_| timestamp.source),
             diagnostics: *observation,
             feedback,
