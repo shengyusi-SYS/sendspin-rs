@@ -7,6 +7,7 @@ use super::reader::Reader;
 use super::source::Publication;
 use super::transport::{self, DeviceSide, PrepareSide};
 use super::*;
+use crate::audio::sync_diagnostics::DiagnosticSamples;
 use crate::sync::Clock;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU8};
@@ -233,6 +234,7 @@ pub(super) struct Worker {
     feedback: FeedbackWorker,
     events: Consumer<Event>,
     diagnostics: SyncDiagnosticsReader,
+    last_clock_sample_at: Option<Instant>,
     latest: Option<Event>,
     snapshot: Option<(u64, u64)>,
     prepared_base: u64,
@@ -345,6 +347,7 @@ pub(super) fn build(
         feedback: FeedbackWorker::new(format.sample_rate),
         events: events_rx,
         diagnostics,
+        last_clock_sample_at: None,
         latest: None,
         snapshot: None,
         prepared_base: 0,
@@ -418,7 +421,7 @@ fn allocation_budget(
     budget.add_arc::<AtomicU64>()?; // actual consumption
     budget.add_arc::<crate::audio::player_contract::MediaBoundary>()?;
     budget.add_arc::<AtomicU64>()?; // dynamic delay
-    budget.add_arc::<Mutex<SyncDiagnosticsSnapshot>>()?;
+    budget.add_arc::<Mutex<DiagnosticSamples>>()?;
     budget.add_array::<i32>(last_capacity)?;
     budget.add_array::<i32>(scratch_capacities[0])?;
     budget.add_array::<f32>(scratch_capacities[1])?;
@@ -744,7 +747,18 @@ impl Worker {
             observation.startup_reanchors = self.startup_reanchors;
             observation.correction_reanchors = self.correction_reanchors;
             observation.last_reanchor_error_us = self.last_reanchor_error;
-            self.diagnostics.publish(observation);
+            let clock = sync
+                .as_deref()
+                .filter(|_| {
+                    self.last_clock_sample_at.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= Duration::from_secs(1)
+                    })
+                })
+                .map(|clock| {
+                    self.last_clock_sample_at = Some(now);
+                    SyncDiagnosticsReader::read_clock(clock, now)
+                });
+            self.diagnostics.publish(observation, clock);
         }
     }
 }
@@ -785,10 +799,11 @@ impl Device {
             .playback
             .duration_since(timestamp.callback)
             .as_micros() as u64;
-        if let Some(previous) = previous_capture {
-            observation.max_callback_gap_us = observation
-                .max_callback_gap_us
-                .max(captured_at.saturating_duration_since(previous).as_micros() as u64);
+        let callback_gap =
+            previous_capture.map(|previous| captured_at.saturating_duration_since(previous));
+        if let Some(gap) = callback_gap {
+            observation.max_callback_gap_us =
+                observation.max_callback_gap_us.max(gap.as_micros() as u64);
         }
         if timestamp_source == cpal::OutputTimestampSource::MonotonicFallback {
             if let Some(evidence) = evidence {
@@ -1017,6 +1032,7 @@ impl Device {
             }
         }
         self.reader.set_presentation(source_now, sample_rate, true);
+        let ready_windows = visible;
         let mut remaining_silence = leading_silence;
         let mut origin = None;
         let mut origin_presentation = None;
@@ -1105,6 +1121,23 @@ impl Device {
             }
             owner.record_callback_underrun(missing);
             observation.underrun_frames = observation.underrun_frames.saturating_add(missing);
+            if missing != 0 {
+                observation.last_underrun = Some(crate::audio::sync_diagnostics::OutputUnderrun {
+                    observed_at: captured_at,
+                    callback: observation.callbacks,
+                    generation: observation.generation,
+                    requested_frames: frames,
+                    missing_frames: missing,
+                    ready_windows,
+                    remaining_windows: visible,
+                    consumed_frames: self.publication.consumed.load(Ordering::Relaxed),
+                    estimated_source_us: source_now,
+                    callback_gap,
+                    applied_delay: playback_delta,
+                    used_device_timestamp: measured.is_some(),
+                    device_xruns: observation.output_xrun_count,
+                });
+            }
         } else {
             observation.silent_callbacks = observation.silent_callbacks.saturating_add(1);
             observation.silent_frames = observation.silent_frames.saturating_add(frames as u64);

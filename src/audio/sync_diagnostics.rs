@@ -4,7 +4,39 @@
 use crate::sync::{ClockHealthSnapshot, ClockSync};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Evidence retained from a callback which filled missing audio with silence.
+/// The ready-window counts refer to the callback's fixed publication budget.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputUnderrun {
+    /// Local monotonic time captured by the output callback.
+    pub observed_at: Instant,
+    /// Callback sequence within this output.
+    pub callback: u64,
+    /// Queue generation observed by this callback.
+    pub generation: u64,
+    /// Total device frames requested in the callback.
+    pub requested_frames: usize,
+    /// Device frames filled with underrun silence.
+    pub missing_frames: u64,
+    /// Prepared windows left in the visible budget before audible rendering.
+    pub ready_windows: usize,
+    /// Visible windows still available when rendering returned.
+    pub remaining_windows: usize,
+    /// Cumulative source consumption after the callback.
+    pub consumed_frames: u64,
+    /// Predicted source time of the callback's first audible frame, when known.
+    pub estimated_source_us: Option<i64>,
+    /// Elapsed time since the preceding callback.
+    pub callback_gap: Option<Duration>,
+    /// Presentation delay actually used, including timestamp fallback.
+    pub applied_delay: Duration,
+    /// Whether the callback supplied a usable device timing measurement.
+    pub used_device_timestamp: bool,
+    /// Backend's cumulative underrun counter, when supplied.
+    pub device_xruns: Option<u32>,
+}
 
 /// Last completed callback observation. Counters are cumulative for the output
 /// stream, including across queue clears. Errors are absent when that callback
@@ -83,6 +115,8 @@ pub struct SyncDiagnosticsSnapshot {
     pub sync_lock_misses: u64,
     /// Frames filled with silence on queue starvation.
     pub underrun_frames: u64,
+    /// Most recent callback that filled missing audio, retained across healthy callbacks.
+    pub last_underrun: Option<OutputUnderrun>,
     /// Available output frames muted by the source-age policy.
     pub source_age_muted_frames: u64,
 }
@@ -90,13 +124,21 @@ pub struct SyncDiagnosticsSnapshot {
 /// Cloneable observer. It does not own a stream or prolong its lifecycle.
 #[derive(Clone)]
 pub struct SyncDiagnosticsReader {
-    callback: Arc<Mutex<SyncDiagnosticsSnapshot>>,
+    samples: Arc<Mutex<DiagnosticSamples>>,
     clock: Arc<Mutex<ClockSync>>,
+}
+
+#[derive(Default)]
+pub(crate) struct DiagnosticSamples {
+    callback: SyncDiagnosticsSnapshot,
+    clock: Option<SyncClockDiagnostics>,
 }
 
 /// Clock model sampled off the audio thread, independently of the callback.
 #[derive(Clone, Copy, Debug)]
 pub struct SyncClockDiagnostics {
+    /// Local monotonic time at which the model was read.
+    pub sampled_at: Instant,
     /// Freshness and probe counters at observation time.
     pub health: ClockHealthSnapshot,
     /// Filter estimate at its last accepted sample (not an acoustic offset).
@@ -110,22 +152,36 @@ pub struct SyncClockDiagnostics {
 impl SyncDiagnosticsReader {
     pub(crate) fn new(clock: Arc<Mutex<ClockSync>>) -> Self {
         Self {
-            callback: Arc::new(Mutex::new(SyncDiagnosticsSnapshot::default())),
+            samples: Arc::new(Mutex::new(DiagnosticSamples::default())),
             clock,
         }
     }
 
     /// Read a coherent last callback snapshot. Call only off the audio thread.
     pub fn snapshot(&self) -> SyncDiagnosticsSnapshot {
-        *self.callback.lock()
+        self.samples.lock().callback
+    }
+
+    /// Read the latest published samples without waiting or taking the playback clock lock.
+    /// The preparation worker observes the model independently of the callback.
+    pub fn try_observation(
+        &self,
+    ) -> Option<(SyncDiagnosticsSnapshot, Option<SyncClockDiagnostics>)> {
+        self.samples
+            .try_lock()
+            .map(|samples| (samples.callback, samples.clock))
     }
 
     /// Read the current model independently; it need not match callback time.
     pub fn clock_snapshot(&self) -> SyncClockDiagnostics {
-        let clock = self.clock.lock();
+        Self::read_clock(&self.clock.lock(), Instant::now())
+    }
+
+    pub(crate) fn read_clock(clock: &ClockSync, sampled_at: Instant) -> SyncClockDiagnostics {
         let (offset_us, estimated_drift_ppm, applied_drift_ppm) = clock.diagnostic_estimate();
         let health = clock.health();
         SyncClockDiagnostics {
+            sampled_at,
             health,
             offset_us,
             estimated_drift_ppm,
@@ -133,11 +189,18 @@ impl SyncDiagnosticsReader {
         }
     }
 
-    pub(crate) fn publish(&self, observation: SyncDiagnosticsSnapshot) {
+    pub(crate) fn publish(
+        &self,
+        callback: SyncDiagnosticsSnapshot,
+        clock: Option<SyncClockDiagnostics>,
+    ) {
         // A reader must never delay audio. The next callback retries with all
         // cumulative counters, so a missed publication does not lose events.
-        if let Some(mut latest) = self.callback.try_lock() {
-            *latest = observation;
+        if let Some(mut latest) = self.samples.try_lock() {
+            latest.callback = callback;
+            if clock.is_some() {
+                latest.clock = clock;
+            }
         }
     }
 }
@@ -161,24 +224,38 @@ mod tests {
             last_reanchor_error_us: Some(510_000),
             ..Default::default()
         };
-        let held = reader.callback.lock();
-        reader.publish(snapshot); // Would deadlock if publication acquired a blocking lock.
-        assert_eq!(held.callbacks, 0);
+        let held = reader.samples.lock();
+        reader.publish(snapshot, None); // Would deadlock if publication acquired a blocking lock.
+        assert_eq!(held.callback.callbacks, 0);
         drop(held);
-        reader.publish(SyncDiagnosticsSnapshot {
-            callbacks: 8,
-            ..snapshot
-        });
+        reader.publish(
+            SyncDiagnosticsSnapshot {
+                callbacks: 8,
+                ..snapshot
+            },
+            None,
+        );
         assert_eq!(reader.snapshot().correction_reanchors, 2);
         assert_eq!(reader.snapshot().access_silence_frames, 441);
         assert_eq!(reader.snapshot().last_access_miss_callback, 7);
         assert_eq!(reader.snapshot().last_access_miss_phase, Some("render"));
         assert_eq!(reader.snapshot().last_reanchor_error_us, Some(510_000));
-        reader.publish(SyncDiagnosticsSnapshot {
-            callbacks: 9,
-            raw_error_us: None,
-            ..snapshot
-        });
+        let clock = reader.clock.lock();
+        let sampled_at = Instant::now();
+        reader.publish(
+            SyncDiagnosticsSnapshot {
+                callbacks: 9,
+                raw_error_us: None,
+                ..snapshot
+            },
+            Some(SyncDiagnosticsReader::read_clock(&clock, sampled_at)),
+        );
+        let (callback, model) = reader
+            .try_observation()
+            .expect("observing must not take the model lock");
+        assert_eq!(callback.callbacks, 9);
+        assert_eq!(model.unwrap().sampled_at, sampled_at);
+        drop(clock);
         assert_eq!(reader.snapshot().raw_error_us, None);
         let model = reader.clock_snapshot();
         assert_eq!(model.applied_drift_ppm, Some(0.0));

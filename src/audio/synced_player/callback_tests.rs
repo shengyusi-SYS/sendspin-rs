@@ -1332,7 +1332,23 @@ fn callback_worker_pause_drains_prepared_pcm_then_resumes_without_skipping() {
     assert_eq!(consumed, 10);
     assert_eq!(h.owner.consumed_frames(h.scope), Ok(70));
     assert_eq!(h.owner.health(h.scope).unwrap().underrun_frames(), 25);
-    assert_eq!(h.diagnostics.snapshot().underrun_frames, 25);
+    let report = h.diagnostics.snapshot();
+    assert_eq!(report.underrun_frames, 25);
+    let gap = report
+        .last_underrun
+        .expect("the healthy callback retains the previous gap");
+    assert!(gap.callback < report.callbacks);
+    assert_eq!(
+        (
+            gap.requested_frames,
+            gap.missing_frames,
+            gap.consumed_frames
+        ),
+        (10, 10, 60)
+    );
+    assert_eq!((gap.ready_windows, gap.remaining_windows), (0, 0));
+    assert_eq!(gap.applied_delay, Duration::from_micros(167_000));
+    assert!(gap.used_device_timestamp);
 }
 
 // T2: the hook is only a controlled scheduling boundary inside the real
