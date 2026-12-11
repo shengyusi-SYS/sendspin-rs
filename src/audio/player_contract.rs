@@ -478,6 +478,51 @@ impl CallbackObservation {
     }
 }
 
+/// Progress published by the non-realtime preparation worker for one renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedOutputProgress {
+    pub(crate) consumed_frames: u64,
+    pub(crate) media_boundary_us: Option<i64>,
+    pub(crate) queued_frames: usize,
+    pub(crate) queued_buffers: usize,
+    pub(crate) peak_callback_frames: usize,
+    pub(crate) prepared_through: u64,
+    pub(crate) prepared_at: Option<Instant>,
+}
+
+impl PreparedOutputProgress {
+    /// Source frames consumed by the device callback within this renderer scope.
+    pub fn consumed_frames(self) -> u64 {
+        self.consumed_frames
+    }
+
+    /// End of the source media actually consumed or retired by the callback.
+    pub fn media_boundary_us(self) -> Option<i64> {
+        self.media_boundary_us
+    }
+
+    /// Canonical frames still retained, including those awaiting preparation.
+    pub fn queued_frames(self) -> usize {
+        self.queued_frames
+    }
+
+    /// Largest physical callback request observed within this renderer scope.
+    pub fn peak_callback_frames(self) -> usize {
+        self.peak_callback_frames
+    }
+
+    /// Published frames still awaiting consumption. Media timestamps still
+    /// govern their presentation if the input contains gaps.
+    pub fn prepared_frames(self) -> u64 {
+        self.prepared_through.saturating_sub(self.consumed_frames)
+    }
+
+    /// Publication time of the last prepared end in the current timeline.
+    pub fn prepared_at(self) -> Option<Instant> {
+        self.prepared_at
+    }
+}
+
 /// The next callback window estimated from one actual device callback, even
 /// while silent. Hosts must assess freshness and leave time for preparation;
 /// callback scheduling jitter can move the next actual deadline.

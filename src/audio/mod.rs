@@ -22,7 +22,7 @@ pub use gain::GainControl;
 pub use player_contract::{
     CallbackObservation, CallbackWindow, EnqueueOutcome, FramePresentation, OpenError,
     OutputBackendError, OutputRouteObservation, OutputTimestampEvidenceSnapshot, PlayerScope,
-    PreStartAbortOutcome, RendererCapacitySnapshot, RendererFault, RendererHealthSnapshot,
+    PreStartAbortOutcome, PreparedOutputProgress, RendererCapacitySnapshot, RendererFault, RendererHealthSnapshot,
     RendererOperationOutcome, RendererOwner, RendererQueueLimits, RendererQueueLimitsError,
     RendererTerminal, ScheduledArmOutcome, ScheduledStartOutcome, ScopeMintError, StartState,
     TerminalAck, TerminalFinalization, TerminalOutcome, TerminalState, TerminalWinner,

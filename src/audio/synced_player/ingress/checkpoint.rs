@@ -35,6 +35,10 @@ pub(crate) struct PublishedCheckpoint {
 }
 
 impl PublishedCheckpoint {
+    pub(crate) fn media_boundary_us(&self) -> Option<i64> {
+        self.media_boundary.read()
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_media_boundary(Arc::new(MediaBoundary::default()))
     }

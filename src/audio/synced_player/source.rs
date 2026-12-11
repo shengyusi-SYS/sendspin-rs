@@ -4,7 +4,8 @@
 use super::ingress::{ControlGate, Observation, PublishedCheckpoint};
 use super::{AudioBuffer, AudioBufferLifetime, PlaybackQueue};
 use crate::audio::{
-    EnqueueOutcome, PlayerScope, RendererOperationOutcome, RendererOwner, RendererQueueLimits,
+    EnqueueOutcome, PlayerScope, PreparedOutputProgress, RendererOperationOutcome, RendererOwner,
+    RendererQueueLimits,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -15,6 +16,7 @@ pub(super) struct Publication {
     pub control: Arc<ControlGate>,
     pub checkpoint: Arc<PublishedCheckpoint>,
     pub consumed: Arc<AtomicU64>,
+    pub prepared_progress: tokio::sync::watch::Sender<PreparedOutputProgress>,
     pub limits: RendererQueueLimits,
     pub channels: usize,
     pub source_age: super::source_age::Control,
@@ -33,6 +35,7 @@ impl Publication {
                 owner.media_boundary_publisher(scope)?,
             )),
             consumed: owner.consumption_counter(scope)?,
+            prepared_progress: tokio::sync::watch::Sender::new(PreparedOutputProgress::default()),
             limits,
             channels,
             source_age: super::source_age::Control::default(),

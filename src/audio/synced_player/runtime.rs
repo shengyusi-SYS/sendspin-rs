@@ -238,6 +238,9 @@ pub(super) struct Worker {
     latest: Option<Event>,
     snapshot: Option<(u64, u64)>,
     prepared_base: u64,
+    published_tail: Option<(u64, u64, Instant)>,
+    last_queue_depth: (usize, usize),
+    last_prepared_progress: crate::audio::PreparedOutputProgress,
     pending_window: bool,
     timeline: u64,
     generation: u64,
@@ -351,6 +354,9 @@ pub(super) fn build(
         latest: None,
         snapshot: None,
         prepared_base: 0,
+        published_tail: None,
+        last_queue_depth: (0, 0),
+        last_prepared_progress: crate::audio::PreparedOutputProgress::default(),
         pending_window: false,
         timeline: 0,
         generation: 0,
@@ -658,6 +664,9 @@ impl Worker {
                             }
                         }
                     }
+                    if self.publication.prepared_progress.receiver_count() != 0 {
+                        self.last_queue_depth = (queue.queued_frames(self.channels), queue.buffer_count());
+                    }
                     let state = self.owner.start_state(self.scope).ok();
                     let boundary = match state {
                         Some(
@@ -731,8 +740,13 @@ impl Worker {
                         .expect("scope prepared source progress");
                     self.pending_window = true;
                 }
+                let builder = self.producer.builder_mut();
+                let prepared_tail = (builder.valid > 0).then_some((builder.epoch, self.prepared_base, now));
                 if !self.producer.publish() {
                     break;
+                }
+                if let Some(tail) = prepared_tail {
+                    self.published_tail = Some(tail);
                 }
                 self.pending_window = false;
                 use_reserved_credit = false;
@@ -743,6 +757,7 @@ impl Worker {
             // ring publication are not one atomic audible-switch operation.
             self.timing.publish(timing);
         }
+        self.publish_prepared_progress(latest_callback.map(|callback| callback.peak_frames()));
         if let Some(mut observation) = latest_diagnostics {
             observation.startup_reanchors = self.startup_reanchors;
             observation.correction_reanchors = self.correction_reanchors;
@@ -759,6 +774,32 @@ impl Worker {
                     SyncDiagnosticsReader::read_clock(clock, now)
                 });
             self.diagnostics.publish(observation, clock);
+        }
+    }
+
+    fn publish_prepared_progress(&mut self, peak_callback_frames: Option<usize>) {
+        let sender = &self.publication.prepared_progress;
+        if sender.receiver_count() == 0 {
+            return;
+        }
+        let consumed_frames = self.publication.consumed.load(Ordering::Acquire);
+        let epoch = self.publication.control.view().epoch();
+        let (prepared_through, prepared_at) = self
+            .published_tail
+            .filter(|(published_epoch, _, _)| *published_epoch == epoch)
+            .map_or((consumed_frames, None), |(_, end, at)| (end, Some(at)));
+        let progress = crate::audio::PreparedOutputProgress {
+            consumed_frames,
+            media_boundary_us: self.publication.checkpoint.media_boundary_us(),
+            queued_frames: self.last_queue_depth.0,
+            queued_buffers: self.last_queue_depth.1,
+            peak_callback_frames: peak_callback_frames.unwrap_or(self.last_prepared_progress.peak_callback_frames),
+            prepared_through,
+            prepared_at,
+        };
+        if progress != self.last_prepared_progress {
+            self.last_prepared_progress = progress;
+            sender.send_replace(progress);
         }
     }
 }

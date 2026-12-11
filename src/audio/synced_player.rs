@@ -1779,6 +1779,12 @@ impl SyncedPlayer {
         self.renderer.health(self.scope)
     }
 
+    /// Observe the prepared and consumed positions without polling the source queue.
+    /// The output preparation worker publishes changes, outside the audio callback.
+    pub fn subscribe_prepared_output(&self) -> tokio::sync::watch::Receiver<crate::audio::PreparedOutputProgress> {
+        self.source_age.prepared_progress.subscribe()
+    }
+
     /// Latest physical device callback window, including silent callbacks.
     pub fn callback_window(&self) -> Result<Option<CallbackWindow>, RendererOperationOutcome> {
         self.renderer.callback_window(self.scope)
