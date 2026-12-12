@@ -111,7 +111,7 @@ impl OpusDecoder {
 }
 
 impl Decoder for OpusDecoder {
-    fn decode(&self, data: &[u8]) -> Result<Arc<[i32]>, Error> {
+    fn decode(&self, data: &[u8]) -> Result<Arc<[f32]>, Error> {
         if data.is_empty() {
             return Err(Error::Protocol("Empty Opus packet".to_string()));
         }
@@ -142,11 +142,7 @@ impl Decoder for OpusDecoder {
         .map_err(|error| Error::Protocol(format!("Opus decode error: {error}")))?;
         output.truncate(samples_per_channel * self.channels);
 
-        let samples = output
-            .into_iter()
-            .map(|sample| (sample.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32)
-            .collect::<Vec<_>>();
-        Ok(Arc::from(samples.into_boxed_slice()))
+        Ok(Arc::from(output))
     }
 }
 
@@ -205,13 +201,13 @@ mod tests {
                 decoded
                     .chunks_exact(channels)
                     .map(|frame| frame[channel])
-                    .max()
+                    .max_by(f32::total_cmp)
                     .unwrap()
             };
-            assert!(peaks(1) > i32::MAX / 8);
+            assert!(peaks(1) > 0.125);
             assert!((0..channels)
                 .filter(|channel| *channel != 1)
-                .all(|channel| peaks(channel) < peaks(1) / 8));
+                .all(|channel| peaks(channel) < peaks(1) / 8.0));
         }
     }
 }

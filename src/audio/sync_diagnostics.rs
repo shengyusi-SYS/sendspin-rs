@@ -105,6 +105,8 @@ pub struct SyncDiagnosticsSnapshot {
     pub inserted_frames: u64,
     /// Frames actually discarded by the corrector.
     pub dropped_frames: u64,
+    /// Samples clipped after gain and processing, before device format conversion.
+    pub clipped_samples: u64,
     /// Startup or explicit delay-change reanchors.
     pub startup_reanchors: u64,
     /// Automatic large-error reanchors, separately from startup.

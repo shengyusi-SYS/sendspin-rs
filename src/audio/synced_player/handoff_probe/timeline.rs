@@ -34,7 +34,7 @@ pub(super) struct Span {
     epoch: u64,
     channels: usize,
     frames: Box<[Frame]>,
-    pcm: Box<[i32]>,
+    pcm: Box<[f32]>,
     pub(super) lifetime: Option<DropWitness>,
     checkpoint: Option<Arc<PublishedCheckpoint>>,
 }
@@ -44,7 +44,7 @@ pub(super) struct Preparation {
     retired_through: u64,
     output_frames: u64,
     sources: Vec<(u64, Weak<dyn AudioBufferLifetime>)>,
-    last: Vec<i32>,
+    last: Vec<f32>,
     channels: usize,
     rate: u32,
     window_frames: usize,
@@ -77,14 +77,14 @@ impl Preparation {
         let samples = window_frames
             .checked_mul(channels)
             .expect("window sample bound");
-        std::alloc::Layout::array::<i32>(samples).expect("window PCM layout");
+        std::alloc::Layout::array::<f32>(samples).expect("window PCM layout");
         std::alloc::Layout::array::<Frame>(window_frames).expect("window metadata layout");
         Self {
             cursor: PlaybackQueue::new(),
             retired_through: 0,
             output_frames: 0,
             sources: Vec::new(),
-            last: vec![0; channels],
+            last: vec![0.0; channels],
             channels,
             rate,
             window_frames,
@@ -112,7 +112,7 @@ impl Preparation {
         self.retired_through = 0;
         self.output_frames = 0;
         self.sources.clear();
-        self.last.fill(0);
+        self.last.fill(0.0);
         self.schedule = CorrectionSchedule::default();
         self.insert_counter = 0;
         self.drop_counter = 0;
@@ -348,7 +348,7 @@ impl Preparation {
                 // Existing drop branch repeats last if no following frame exists.
             }
             if missing {
-                pcm.resize(pcm.len() + self.channels, 0);
+                pcm.resize(pcm.len() + self.channels, 0.0);
             } else {
                 pcm.extend_from_slice(&self.last);
             }
@@ -387,13 +387,13 @@ struct Read {
 fn render_active(
     span: &Span,
     offset: &mut usize,
-    output: &mut [i32],
+    output: &mut [f32],
     gate: &ClaimGate,
     progress: &AtomicU64,
 ) -> Read {
     assert_eq!(output.len() % span.channels, 0);
     assert!(gate.view().callback_active());
-    output.fill(0);
+    output.fill(0.0);
     let mut visited = 0;
     let mut missing = 0;
     let mut view = gate.view();
@@ -475,17 +475,17 @@ fn render_active(
 }
 
 impl DeviceSide<Span> {
-    fn render_span(&mut self, output: &mut [i32], channels: usize) -> usize {
+    fn render_span(&mut self, output: &mut [f32], channels: usize) -> usize {
         self.gate.begin_callback();
         let missing = self.render_span_active(output, channels);
         self.gate.end_callback();
         missing
     }
 
-    pub(super) fn render_span_active(&mut self, output: &mut [i32], channels: usize) -> usize {
+    pub(super) fn render_span_active(&mut self, output: &mut [f32], channels: usize) -> usize {
         assert_eq!(output.len() % channels, 0);
         assert!(self.gate.view().callback_active());
-        output.fill(0);
+        output.fill(0.0);
         let total = output.len() / channels;
         let mut written = 0;
         let mut missing = 0;
@@ -521,10 +521,13 @@ impl DeviceSide<Span> {
 }
 
 fn sources(channels: u8) -> Vec<(u64, AudioBuffer)> {
-    let samples: [Vec<i32>; 2] = if channels == 1 {
-        [vec![10, 20], vec![30, 40]]
+    let samples: [Vec<f32>; 2] = if channels == 1 {
+        [vec![10.0, 20.0], vec![30.0, 40.0]]
     } else {
-        [vec![10, 110, 20, 120], vec![30, 130, 40, 140]]
+        [
+            vec![10.0, 110.0, 20.0, 120.0],
+            vec![30.0, 130.0, 40.0, 140.0],
+        ]
     };
     samples
         .into_iter()
@@ -545,25 +548,25 @@ fn realtime_handoff_probe_timeline_correction_crosses_source_boundary_in_mono_an
         let span = preparation.prepare(0, &[1, 2, 1]);
         let (mut producer, mut device) = pipe_for::<Span>(1);
         assert!(producer.publish(span).is_ok());
-        let mut prefix = vec![0; usize::from(channels)];
+        let mut prefix = vec![0.0; usize::from(channels)];
         assert_eq!(device.render_span(&mut prefix, channels.into()), 0);
         assert_eq!(
             prefix,
             if channels == 1 {
-                vec![10]
+                vec![10.0]
             } else {
-                vec![10, 110]
+                vec![10.0, 110.0]
             }
         );
         assert_eq!(device.progress.load(Ordering::Acquire), 1);
-        let mut rest = vec![0; usize::from(channels) * 2];
+        let mut rest = vec![0.0; usize::from(channels) * 2];
         assert_eq!(device.render_span(&mut rest, channels.into()), 0);
         assert_eq!(
             rest,
             if channels == 1 {
-                vec![30, 40]
+                vec![30.0, 40.0]
             } else {
-                vec![30, 130, 40, 140]
+                vec![30.0, 130.0, 40.0, 140.0]
             }
         );
         assert_eq!(device.progress.load(Ordering::Acquire), 4);
@@ -578,24 +581,24 @@ fn realtime_handoff_probe_timeline_replacement_replans_cross_source_frame_withou
     let old_span = old.prepare(0, &[1, 2, 1]);
     let (mut producer, mut device) = pipe_for::<Span>(2);
     assert!(producer.publish(old_span).is_ok());
-    assert_eq!(device.render_span(&mut [0], 1), 0);
+    assert_eq!(device.render_span(&mut [0.0], 1), 0);
     assert!(device.gate.replace(device.gate.observe().unwrap()).is_ok());
-    let mut stale = [99; 2];
+    let mut stale = [99.0; 2];
     assert_eq!(device.render_span(&mut stale, 1), 2);
-    assert_eq!(stale, [0, 0]);
+    assert_eq!(stale, [0.0, 0.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 1);
     // Reconstruct the private preparation cursor at actual consumption, then
     // apply the real queue's pending replacement. No advance of current's tail.
     let mut fresh = Preparation::new(sources(1));
     fresh.prepare(0, &[1]);
-    let mut replacement = source_pcm(&[50, 60]);
+    let mut replacement = source_pcm(&[50.0, 60.0]);
     replacement.timestamp = 2_000;
     fresh.push(3, replacement);
     let new_span = fresh.prepare(device.gate.view().epoch(), &[2, 1]);
     assert!(producer.publish(new_span).is_ok());
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(device.render_span(&mut output, 1), 0);
-    assert_eq!(output, [50, 60]);
+    assert_eq!(output, [50.0, 60.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     assert_eq!(producer.reclaim(), 2);
 }
@@ -606,13 +609,13 @@ fn realtime_handoff_probe_timeline_repeat_between_sources_does_not_consume_next_
     let span = preparation.prepare(0, &[1, 1, 0, 1, 1]);
     let (mut producer, mut device) = pipe_for::<Span>(1);
     assert!(producer.publish(span).is_ok());
-    let mut prefix = [0; 3];
+    let mut prefix = [0.0; 3];
     assert_eq!(device.render_span(&mut prefix, 1), 0);
-    assert_eq!(prefix, [10, 20, 20]);
+    assert_eq!(prefix, [10.0, 20.0, 20.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 2);
-    let mut suffix = [0; 2];
+    let mut suffix = [0.0; 2];
     assert_eq!(device.render_span(&mut suffix, 1), 0);
-    assert_eq!(suffix, [30, 40]);
+    assert_eq!(suffix, [30.0, 40.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     assert_eq!(producer.reclaim(), 1);
 }
@@ -623,21 +626,21 @@ fn realtime_handoff_probe_timeline_window_bound_splits_preparation_without_losin
     let mut preparation = Preparation::with_window_frames(sources(2), 2);
     let first = preparation.prepare(0, &[1, 2, 1]);
     assert_eq!(first.frames.len(), 2);
-    assert_eq!(&*first.pcm, [10, 110, 30, 130]);
+    assert_eq!(&*first.pcm, [10.0, 110.0, 30.0, 130.0]);
     let second = preparation.prepare(0, &[1]);
     let (mut producer, mut device) = pipe_for::<Span>(2);
     assert!(producer.publish(first).is_ok());
     assert!(producer.publish(second).is_ok());
-    let mut output = [0; 8];
+    let mut output = [0.0; 8];
     assert_eq!(device.render_span(&mut output, 2), 1);
-    assert_eq!(output, [10, 110, 30, 130, 40, 140, 0, 0]);
+    assert_eq!(output, [10.0, 110.0, 30.0, 130.0, 40.0, 140.0, 0.0, 0.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     assert_eq!(producer.reclaim(), 2);
 }
 
 #[test]
 fn realtime_handoff_probe_timeline_source_identity_does_not_retain_consumed_pcm() {
-    let source = source_pcm(&[10, 20]);
+    let source = source_pcm(&[10.0, 20.0]);
     let released = Arc::downgrade(&source.samples);
     let mut preparation = Preparation::new(vec![(1, source)]);
     let span = preparation.prepare(0, &[1, 1]);
@@ -645,13 +648,13 @@ fn realtime_handoff_probe_timeline_source_identity_does_not_retain_consumed_pcm(
         released.upgrade().is_none(),
         "private preparation no longer needs the source allocation"
     );
-    assert_eq!(&*span.pcm, [10, 20]);
+    assert_eq!(&*span.pcm, [10.0, 20.0]);
 }
 
 #[test]
 fn realtime_handoff_probe_timeline_real_schedule_preserves_cadence_across_windows() {
     for error in [10_000, -10_000] {
-        let samples: Vec<i32> = (1..=503).collect();
+        let samples: Vec<f32> = (1..=503).map(|s| s as f32).collect();
         let mut preparation = Preparation::with_window_frames(vec![(1, source_pcm(&samples))], 128);
         let schedule = CorrectionPlanner::new().plan(error, 1_000, false);
         let (mut producer, mut device) = pipe_for::<Span>(4);
@@ -661,16 +664,19 @@ fn realtime_handoff_probe_timeline_real_schedule_preserves_cadence_across_window
             remaining -= span.frames.len();
             assert!(producer.publish(span).is_ok());
         }
-        let mut output = [0; 501];
+        let mut output = [0.0; 501];
         assert_eq!(device.render_span(&mut output[..129], 1), 0);
         assert_eq!(device.render_span(&mut output[129..257], 1), 0);
         assert_eq!(device.render_span(&mut output[257..], 1), 0);
-        assert_eq!(&output[..499], &(1..=499).collect::<Vec<i32>>());
+        assert_eq!(
+            &output[..499],
+            &(1..=499).map(|s| s as f32).collect::<Vec<f32>>()
+        );
         if error > 0 {
-            assert_eq!(&output[499..], [501, 502]);
+            assert_eq!(&output[499..], [501.0, 502.0]);
             assert_eq!(device.progress.load(Ordering::Acquire), 502);
         } else {
-            assert_eq!(&output[499..], [499, 500]);
+            assert_eq!(&output[499..], [499.0, 500.0]);
             assert_eq!(device.progress.load(Ordering::Acquire), 500);
         }
         assert_eq!(producer.reclaim(), 4);
@@ -679,7 +685,7 @@ fn realtime_handoff_probe_timeline_real_schedule_preserves_cadence_across_window
 
 #[test]
 fn realtime_handoff_probe_timeline_source_identity_distinguishes_reused_sample_allocation() {
-    let first = source_pcm(&[10, 20]);
+    let first = source_pcm(&[10.0, 20.0]);
     let second = AudioBuffer {
         timestamp: 2_000,
         samples: Arc::clone(&first.samples),
@@ -694,17 +700,17 @@ fn realtime_handoff_probe_timeline_source_identity_distinguishes_reused_sample_a
     let span = preparation.prepare(0, &[1, 1, 1]);
     let (mut producer, mut device) = pipe_for::<Span>(1);
     assert!(producer.publish(span).is_ok());
-    let mut prefix = [0; 3];
+    let mut prefix = [0.0; 3];
     assert_eq!(device.render_span(&mut prefix, 1), 0);
-    assert_eq!(prefix, [10, 20, 10]);
+    assert_eq!(prefix, [10.0, 20.0, 10.0]);
     assert_eq!(producer.reclaim(), 1);
     // A renewed view retains the second source's identity despite shared PCM.
     let mut fresh = Preparation::new(vec![(2, resumed)]);
     fresh.prepare(0, &[1]);
     assert!(producer.publish(fresh.prepare(0, &[1])).is_ok());
-    let mut suffix = [0];
+    let mut suffix = [0.0];
     assert_eq!(device.render_span(&mut suffix, 1), 0);
-    assert_eq!(suffix, [20]);
+    assert_eq!(suffix, [20.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     assert_eq!(producer.reclaim(), 1);
 }
@@ -712,7 +718,7 @@ fn realtime_handoff_probe_timeline_source_identity_distinguishes_reused_sample_a
 #[test]
 fn realtime_handoff_probe_timeline_real_schedule_pauses_cadence_without_measured_timestamp() {
     for error in [10_000, -10_000] {
-        let samples: Vec<i32> = (1..=503).collect();
+        let samples: Vec<f32> = (1..=503).map(|s| s as f32).collect();
         let mut preparation = Preparation::with_window_frames(vec![(1, source_pcm(&samples))], 512);
         let schedule = CorrectionPlanner::new().plan(error, 1_000, false);
         let (mut producer, mut device) = pipe_for::<Span>(3);
@@ -721,14 +727,17 @@ fn realtime_handoff_probe_timeline_real_schedule_pauses_cadence_without_measured
                 .publish(preparation.prepare_scheduled(0, count, schedule, measured))
                 .is_ok());
         }
-        let mut output = [0; 501];
+        let mut output = [0.0; 501];
         assert_eq!(device.render_span(&mut output, 1), 0);
-        assert_eq!(&output[..500], &(1..=500).collect::<Vec<i32>>());
+        assert_eq!(
+            &output[..500],
+            &(1..=500).map(|s| s as f32).collect::<Vec<f32>>()
+        );
         if error > 0 {
-            assert_eq!(output[500], 502);
+            assert_eq!(output[500], 502.0);
             assert_eq!(device.progress.load(Ordering::Acquire), 502);
         } else {
-            assert_eq!(output[500], 500);
+            assert_eq!(output[500], 500.0);
             assert_eq!(device.progress.load(Ordering::Acquire), 500);
         }
         assert_eq!(producer.reclaim(), 3);
@@ -763,11 +772,11 @@ fn realtime_handoff_probe_timeline_clear_reconciles_admission_and_reclaims_off_d
     let (ready_tx, ready_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     let reader = thread::spawn(move || {
-        let mut prefix = [0];
+        let mut prefix = [0.0];
         let missing_prefix = device.render_span(&mut prefix, 1);
         ready_tx.send((prefix, missing_prefix)).unwrap();
         resume_rx.recv().unwrap();
-        let mut output = [0; 3];
+        let mut output = [0.0; 3];
         let missing = device.render_span(&mut output, 1);
         (device, output, missing)
     });
@@ -778,8 +787,8 @@ fn realtime_handoff_probe_timeline_clear_reconciles_admission_and_reclaims_off_d
         .capacity(ledger.scope)
         .unwrap()
         .current_frames();
-    let new_source = source_pcm(&[50, 60]);
-    let admitted = ledger.try_enqueue(source_pcm(&[50, 60]), &gate, || {});
+    let new_source = source_pcm(&[50.0, 60.0]);
+    let admitted = ledger.try_enqueue(source_pcm(&[50.0, 60.0]), &gate, || {});
     let mut fresh = Preparation::new(vec![(3, new_source)]);
     let mut next = fresh.prepare(gate.view().epoch(), &[1, 1]);
     next.lifetime = Some(DropWitness(dropped_tx));
@@ -787,7 +796,7 @@ fn realtime_handoff_probe_timeline_clear_reconciles_admission_and_reclaims_off_d
     resume_tx.send(()).unwrap();
     let (_device, output, missing) = reader.join().unwrap();
     // Assert only after releasing and joining the controlled reader.
-    assert_eq!((prefix, missing_prefix), ([10], 0));
+    assert_eq!((prefix, missing_prefix), ([10.0], 0));
     assert_eq!(clear, Ok(RendererOperationOutcome::Applied));
     assert_eq!(empty, 0);
     assert!(matches!(
@@ -798,7 +807,7 @@ fn realtime_handoff_probe_timeline_clear_reconciles_admission_and_reclaims_off_d
         })
     ));
     assert!(published);
-    assert_eq!((output, missing), ([50, 60, 0], 1));
+    assert_eq!((output, missing), ([50.0, 60.0, 0.0], 1));
     assert!(dropped_rx.try_recv().is_err(), "collector has not run");
     ledger.reconcile();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(3));
@@ -820,7 +829,7 @@ fn realtime_handoff_probe_timeline_clear_reconciles_admission_and_reclaims_off_d
 #[test]
 fn realtime_handoff_probe_final_pcm_cannot_defer_actual_fallback_decision() {
     for error in [10_000, -10_000] {
-        let samples: Vec<i32> = (1..=503).collect();
+        let samples: Vec<f32> = (1..=503).map(|s| s as f32).collect();
         let mut preparation = Preparation::with_window_frames(vec![(1, source_pcm(&samples))], 512);
         let schedule = CorrectionPlanner::new().plan(error, 1_000, false);
         let (mut producer, mut device) = pipe_for::<Span>(2);
@@ -832,19 +841,23 @@ fn realtime_handoff_probe_final_pcm_cannot_defer_actual_fallback_decision() {
         assert!(producer
             .publish(preparation.prepare_scheduled(0, 1, schedule, true))
             .is_ok());
-        let mut prefix = [0; 499];
+        let mut prefix = [0.0; 499];
         assert_eq!(device.render_span(&mut prefix, 1), 0);
-        assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 1));
+        assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 1.0));
         assert_eq!(device.progress.load(Ordering::Acquire), 499);
-        let mut future_fallback_output = [0];
+        let mut future_fallback_output = [0.0];
         assert_eq!(device.render_span(&mut future_fallback_output, 1), 0);
         let source_delta = device.progress.load(Ordering::Acquire) - 499;
         // Existing fallback contract: output source frame 500, consume one,
         // retain the correction counter for a later measured callback.
-        let required_fallback = ([500], 1);
+        let required_fallback = ([500.0], 1);
         assert_eq!(
             (future_fallback_output, source_delta),
-            if error > 0 { ([501], 2) } else { ([499], 0) }
+            if error > 0 {
+                ([501.0], 2)
+            } else {
+                ([499.0], 0)
+            }
         );
         assert_ne!(
             (future_fallback_output, source_delta),

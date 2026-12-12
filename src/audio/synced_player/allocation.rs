@@ -82,10 +82,10 @@ impl Budget {
         // The aggregate represents separate source allocations. Validate one
         // maximum legal allocation without pretending their sum is one array.
         Layout::new::<ArcHeader>()
-            .extend(Layout::array::<i32>(input_samples).ok()?)
+            .extend(Layout::array::<f32>(input_samples).ok()?)
             .ok()?;
         let mut budget = Self::default();
-        budget.add_bytes(samples.checked_mul(std::mem::size_of::<i32>())?)?;
+        budget.add_bytes(samples.checked_mul(std::mem::size_of::<f32>())?)?;
         let objects = limits.hard_buffers().checked_mul(2)?.checked_add(1)?;
         // Variable source lengths can incur different trailing Arc alignment.
         let per_arc_overhead = Layout::new::<ArcHeader>()
@@ -125,7 +125,7 @@ impl Budget {
             )
         } else {
             let one = Layout::array::<Frame>(frames).ok()?.size().checked_add(
-                Layout::array::<i32>(frames.checked_mul(channels)?)
+                Layout::array::<f32>(frames.checked_mul(channels)?)
                     .ok()?
                     .size(),
             )?;

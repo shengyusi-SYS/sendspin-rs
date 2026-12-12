@@ -38,7 +38,7 @@ impl PcmDecoder {
 }
 
 impl Decoder for PcmDecoder {
-    fn decode(&self, data: &[u8]) -> Result<Arc<[i32]>, Error> {
+    fn decode(&self, data: &[u8]) -> Result<Arc<[f32]>, Error> {
         let bytes_per_sample: usize = match self.bit_depth {
             16 => 2,
             24 => 3,
@@ -59,41 +59,41 @@ impl Decoder for PcmDecoder {
 
         match (self.bit_depth, self.endian) {
             (16, PcmEndian::Little) => {
-                let samples: Vec<i32> = data
+                let samples: Vec<f32> = data
                     .chunks_exact(2)
                     .map(|c| {
                         let i16_val = i16::from_le_bytes([c[0], c[1]]);
-                        i32::from_sample(i16_val)
+                        f32::from_sample(i16_val)
                     })
                     .collect();
                 Ok(Arc::from(samples.into_boxed_slice()))
             }
             (16, PcmEndian::Big) => {
-                let samples: Vec<i32> = data
+                let samples: Vec<f32> = data
                     .chunks_exact(2)
                     .map(|c| {
                         let i16_val = i16::from_be_bytes([c[0], c[1]]);
-                        i32::from_sample(i16_val)
+                        f32::from_sample(i16_val)
                     })
                     .collect();
                 Ok(Arc::from(samples.into_boxed_slice()))
             }
             (24, PcmEndian::Little) => {
-                let samples: Vec<i32> = data
+                let samples: Vec<f32> = data
                     .chunks_exact(3)
                     .map(|c| {
                         let extended = i32::from_i24_le([c[0], c[1], c[2]]);
-                        i32::from_sample(cpal::I24::new_unchecked(extended))
+                        f32::from_sample(cpal::I24::new_unchecked(extended))
                     })
                     .collect();
                 Ok(Arc::from(samples.into_boxed_slice()))
             }
             (24, PcmEndian::Big) => {
-                let samples: Vec<i32> = data
+                let samples: Vec<f32> = data
                     .chunks_exact(3)
                     .map(|c| {
                         let extended = i32::from_i24_be([c[0], c[1], c[2]]);
-                        i32::from_sample(cpal::I24::new_unchecked(extended))
+                        f32::from_sample(cpal::I24::new_unchecked(extended))
                     })
                     .collect();
                 Ok(Arc::from(samples.into_boxed_slice()))

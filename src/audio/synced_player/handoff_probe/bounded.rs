@@ -115,15 +115,15 @@ impl<T> DeviceSide<T> {
 }
 
 impl DeviceSide {
-    fn render(&mut self, output: &mut [i32]) -> usize {
+    fn render(&mut self, output: &mut [f32]) -> usize {
         self.gate.begin_callback();
         let missing = self.render_active(output);
         self.gate.end_callback();
         missing
     }
 
-    fn render_active(&mut self, output: &mut [i32]) -> usize {
-        output.fill(0);
+    fn render_active(&mut self, output: &mut [f32]) -> usize {
+        output.fill(0.0);
         if !self.return_slot() || output.is_empty() {
             return output.len();
         }
@@ -167,40 +167,40 @@ impl DeviceSide {
 #[test]
 fn realtime_handoff_probe_partial_callback_invalidates_admission_snapshot() {
     let (mut prepare, mut device) = pipe(1);
-    let prepared = PreparedSource::prepare(&source_pcm(&[1, 2, 3, 4]), 1, 0, &[1; 4]);
+    let prepared = PreparedSource::prepare(&source_pcm(&[1.0, 2.0, 3.0, 4.0]), 1, 0, &[1; 4]);
     assert!(prepare.publish(prepared).is_ok());
-    let mut output = [0];
+    let mut output = [0.0];
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [1]);
+    assert_eq!(output, [1.0]);
     let observation_gate = Arc::clone(&device.gate);
     let before_partial_consumption = observation_gate.observe().unwrap();
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [2]);
+    assert_eq!(output, [2.0]);
     assert!(device.gate.replace(before_partial_consumption).is_err());
     assert!(device.gate.replace(device.gate.observe().unwrap()).is_ok());
-    let mut tail = [0; 2];
+    let mut tail = [0.0; 2];
     assert_eq!(device.render(&mut tail), 0);
-    assert_eq!(tail, [3, 4]);
+    assert_eq!(tail, [3.0, 4.0]);
     assert_eq!(prepare.reclaim(), 1);
 }
 
 #[test]
 fn realtime_handoff_probe_inflight_read_prevents_clear_commit_without_blocking_pcm() {
     let (mut prepare, mut device) = pipe(1);
-    let prepared = PreparedSource::prepare(&source_pcm(&[10, 20]), 1, 0, &[1; 2]);
+    let prepared = PreparedSource::prepare(&source_pcm(&[10.0, 20.0]), 1, 0, &[1; 2]);
     assert!(prepare.publish(prepared).is_ok());
     let before = device.gate.observe().unwrap();
     device.gate.begin_callback();
     assert!(device.gate.clear(before).is_err());
     assert!(device.gate.observe().is_none());
     assert!(device.gate.observe().is_none());
-    let mut output = [0];
+    let mut output = [0.0];
     assert_eq!(device.render_active(&mut output), 0);
-    assert_eq!(output, [10]);
+    assert_eq!(output, [10.0]);
     device.gate.end_callback();
     assert!(device.gate.clear(device.gate.observe().unwrap()).is_ok());
     assert_eq!(device.render(&mut output), 1);
-    assert_eq!(output, [0]);
+    assert_eq!(output, [0.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 1);
     assert_eq!(prepare.reclaim(), 1);
 }
@@ -209,18 +209,18 @@ fn realtime_handoff_probe_inflight_read_prevents_clear_commit_without_blocking_p
 fn realtime_handoff_probe_bounded_retirement_and_resume_do_not_drop_on_device() {
     let (mut prepare, mut device) = pipe(2);
     let (dropped_tx, dropped_rx) = mpsc::channel();
-    for (id, samples) in [(1, [11, 12]), (2, [21, 22])] {
+    for (id, samples) in [(1, [11.0, 12.0]), (2, [21.0, 22.0])] {
         let mut data = PreparedSource::prepare(&source_pcm(&samples), id, 0, &[1, 1]);
         data.lifetime = Some(DropWitness(dropped_tx.clone()));
         assert!(prepare.publish(data).is_ok());
     }
     let device_thread = thread::spawn(move || {
-        let mut output = [0; 5];
+        let mut output = [0.0; 5];
         let missing = device.render(&mut output);
         (device, output, missing)
     });
     let (mut device, output, missing) = device_thread.join().unwrap();
-    assert_eq!(output, [11, 12, 21, 22, 0]);
+    assert_eq!(output, [11.0, 12.0, 21.0, 22.0, 0.0]);
     assert_eq!(missing, 1);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     assert!(device.pending_return.is_none());
@@ -231,11 +231,11 @@ fn realtime_handoff_probe_bounded_retirement_and_resume_do_not_drop_on_device() 
     assert_eq!(dropped_rx.recv().unwrap(), thread::current().id());
     assert_eq!(dropped_rx.recv().unwrap(), thread::current().id());
     assert_eq!(prepare.free.len(), 2);
-    let next = PreparedSource::prepare(&source_pcm(&[31, 32]), 3, 0, &[1, 1]);
+    let next = PreparedSource::prepare(&source_pcm(&[31.0, 32.0]), 3, 0, &[1, 1]);
     assert!(prepare.publish(next).is_ok());
-    let mut resumed = [0; 2];
+    let mut resumed = [0.0; 2];
     assert_eq!(device.render(&mut resumed), 0);
-    assert_eq!(resumed, [31, 32]);
+    assert_eq!(resumed, [31.0, 32.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 6);
     assert_eq!(prepare.reclaim(), 1);
 }
@@ -243,14 +243,14 @@ fn realtime_handoff_probe_bounded_retirement_and_resume_do_not_drop_on_device() 
 #[test]
 fn realtime_handoff_probe_bounded_revoked_slot_does_not_block_new_pcm() {
     let (mut prepare, mut device) = pipe(2);
-    let old = PreparedSource::prepare(&source_pcm(&[1, 2]), 1, 0, &[1, 1]);
+    let old = PreparedSource::prepare(&source_pcm(&[1.0, 2.0]), 1, 0, &[1, 1]);
     assert!(prepare.publish(old).is_ok());
     device.gate.replace(device.gate.observe().unwrap()).unwrap();
-    let replacement = PreparedSource::prepare(&source_pcm(&[20, 21]), 2, 1, &[1, 1]);
+    let replacement = PreparedSource::prepare(&source_pcm(&[20.0, 21.0]), 2, 1, &[1, 1]);
     assert!(prepare.publish(replacement).is_ok());
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [20, 21]);
+    assert_eq!(output, [20.0, 21.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 2);
     assert_eq!(prepare.reclaim(), 2);
 }
@@ -258,19 +258,19 @@ fn realtime_handoff_probe_bounded_revoked_slot_does_not_block_new_pcm() {
 #[test]
 fn realtime_handoff_probe_bounded_clear_discards_current_tail_and_pending() {
     let (mut prepare, mut device) = pipe(3);
-    for (id, samples) in [(1, [1, 2, 3]), (2, [11, 12, 13])] {
+    for (id, samples) in [(1, [1.0, 2.0, 3.0]), (2, [11.0, 12.0, 13.0])] {
         let data = PreparedSource::prepare(&source_pcm(&samples), id, 0, &[1, 1, 1]);
         assert!(prepare.publish(data).is_ok());
     }
-    let mut first = [0];
+    let mut first = [0.0];
     assert_eq!(device.render(&mut first), 0);
-    assert_eq!(first, [1]);
+    assert_eq!(first, [1.0]);
     device.gate.clear(device.gate.observe().unwrap()).unwrap();
-    let new = PreparedSource::prepare(&source_pcm(&[30, 31]), 3, 1, &[1, 1]);
+    let new = PreparedSource::prepare(&source_pcm(&[30.0, 31.0]), 3, 1, &[1, 1]);
     assert!(prepare.publish(new).is_ok());
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [30, 31]);
+    assert_eq!(output, [30.0, 31.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 3);
     assert_eq!(prepare.reclaim(), 3);
     assert_eq!(device.gate.view().current(), 0);
@@ -282,12 +282,12 @@ fn realtime_handoff_probe_bounded_quiescent_drop_needs_no_future_render() {
     let (mut prepare, mut device) = pipe(2);
     let (dropped_tx, dropped_rx) = mpsc::channel();
     for id in [1, 2] {
-        let mut data = PreparedSource::prepare(&source_pcm(&[1, 2]), id, 0, &[1, 1]);
+        let mut data = PreparedSource::prepare(&source_pcm(&[1.0, 2.0]), id, 0, &[1, 1]);
         data.lifetime = Some(DropWitness(dropped_tx.clone()));
         assert!(prepare.publish(data).is_ok());
     }
     let device_thread = thread::spawn(move || {
-        let mut one = [0];
+        let mut one = [0.0];
         device.render(&mut one);
         device
     });
@@ -306,7 +306,7 @@ fn realtime_handoff_probe_bounded_quiescent_drop_needs_no_future_render() {
 #[test]
 fn realtime_handoff_probe_pcm_drains_while_source_queue_owner_is_paused() {
     let mut source_queue = PlaybackQueue::new();
-    source_queue.push(source_pcm(&[11, 12, 13, 14]));
+    source_queue.push(source_pcm(&[11.0, 12.0, 13.0, 14.0]));
     let prepared = PreparedSource::prepare(&source_queue.queue[0].buffer, 1, 0, &[1, 1, 1, 1]);
     assert_eq!(source_queue.queued_frames(1), 4);
     let source_queue = Arc::new(parking_lot::Mutex::new(source_queue));
@@ -321,12 +321,12 @@ fn realtime_handoff_probe_pcm_drains_while_source_queue_owner_is_paused() {
     locked_rx.recv().unwrap();
     let (mut prepare, mut device) = pipe(1);
     assert!(prepare.publish(prepared).is_ok());
-    let mut output = [0; 6];
+    let mut output = [0.0; 6];
     let missing = device.render(&mut output);
     release_tx.send(()).unwrap();
     producer.join().unwrap();
     assert_eq!(missing, 2);
-    assert_eq!(output, [11, 12, 13, 14, 0, 0]);
+    assert_eq!(output, [11.0, 12.0, 13.0, 14.0, 0.0, 0.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 4);
     // The integration must later reconcile this from actual progress; preparation
     // and rendering this immutable view have not silently consumed the source queue.
@@ -337,12 +337,12 @@ fn realtime_handoff_probe_pcm_drains_while_source_queue_owner_is_paused() {
 fn realtime_handoff_probe_clear_empty_then_claim_preserves_new_source_tail() {
     let (mut prepare, mut device) = pipe(1);
     let cleared = device.gate.clear(device.gate.observe().unwrap()).unwrap();
-    let prepared = PreparedSource::prepare(&source_pcm(&[10, 20]), 1, cleared.epoch(), &[1, 1]);
+    let prepared = PreparedSource::prepare(&source_pcm(&[10.0, 20.0]), 1, cleared.epoch(), &[1, 1]);
     assert!(prepare.publish(prepared).is_ok());
-    let mut output = [0];
+    let mut output = [0.0];
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [10]);
+    assert_eq!(output, [10.0]);
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [20]);
+    assert_eq!(output, [20.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 2);
 }

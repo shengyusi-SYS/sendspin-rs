@@ -776,7 +776,7 @@ impl PlaybackQueue {
         &mut self,
         channels: usize,
         sample_rate: u32,
-        destination: Option<&mut [i32]>,
+        destination: Option<&mut [f32]>,
     ) -> bool {
         // Preparation aligns the retained current chunk as well as newly popped
         // chunks. This does not publish disposition; the Reader accepts it later.
@@ -854,8 +854,8 @@ impl PlaybackQueue {
     }
 
     #[cfg(test)]
-    fn next_frame(&mut self, channels: usize, sample_rate: u32) -> Option<Vec<i32>> {
-        let mut frame = vec![0; channels];
+    fn next_frame(&mut self, channels: usize, sample_rate: u32) -> Option<Vec<f32>> {
+        let mut frame = vec![0.0; channels];
         self.consume_next_frame(channels, sample_rate, Some(&mut frame))
             .then_some(frame)
     }
@@ -1812,7 +1812,9 @@ impl SyncedPlayer {
 
     /// Observe the prepared and consumed positions without polling the source queue.
     /// The output preparation worker publishes changes, outside the audio callback.
-    pub fn subscribe_prepared_output(&self) -> tokio::sync::watch::Receiver<crate::audio::PreparedOutputProgress> {
+    pub fn subscribe_prepared_output(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::audio::PreparedOutputProgress> {
         self.source_age.prepared_progress.subscribe()
     }
 
@@ -2477,7 +2479,7 @@ mod tests {
     fn mono_buffer(timestamp: i64, frames: usize) -> AudioBuffer {
         AudioBuffer {
             timestamp,
-            samples: Arc::from(vec![0i32; frames]),
+            samples: Arc::from(vec![0f32; frames]),
             format: test_format_mono(),
         }
     }
@@ -3047,8 +3049,8 @@ mod tests {
         // destructive read for preparation. No new handoff algorithm is modelled.
         // Preparation must not inherit these irreversible queue side effects.
         for (read_before_replacement, expected_pcm, expected_queued) in [
-            (false, vec![20, 21, 22, 23], 4),
-            (true, vec![1, 2, 3, 4, 22, 23], 7),
+            (false, vec![20.0, 21.0, 22.0, 23.0], 4),
+            (true, vec![1.0, 2.0, 3.0, 4.0, 22.0, 23.0], 7),
         ] {
             let format = AudioFormat {
                 sample_rate: 1_000,
@@ -3057,7 +3059,7 @@ mod tests {
             let mut queue = PlaybackQueue::new();
             queue.push(AudioBuffer {
                 timestamp: 0,
-                samples: Arc::from([1, 2, 3, 4]),
+                samples: Arc::from([1.0, 2.0, 3.0, 4.0]),
                 format: format.clone(),
             });
             let mut output = Vec::new();
@@ -3067,7 +3069,7 @@ mod tests {
             }
             queue.push(AudioBuffer {
                 timestamp: 2_000,
-                samples: Arc::from([20, 21, 22, 23]),
+                samples: Arc::from([20.0, 21.0, 22.0, 23.0]),
                 format,
             });
             assert_eq!(queue.queued_frames(1), expected_queued);
@@ -3283,7 +3285,7 @@ mod tests {
     fn test_queue_clear_bumps_generation() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 96];
+        let samples = vec![f32::EQUILIBRIUM; 96];
         queue.push(AudioBuffer {
             timestamp: 1234,
             samples: Arc::from(samples.into_boxed_slice()),
@@ -3311,7 +3313,7 @@ mod tests {
         queue.push_with_lifetime(
             AudioBuffer {
                 timestamp: 1234,
-                samples: Arc::from(vec![i32::EQUILIBRIUM; 96].into_boxed_slice()),
+                samples: Arc::from(vec![f32::EQUILIBRIUM; 96].into_boxed_slice()),
                 format: test_format(),
             },
             Some(Arc::new(DropCounter(Arc::clone(&drops)))),
@@ -3335,7 +3337,7 @@ mod tests {
         queue.push_with_lifetime(
             AudioBuffer {
                 timestamp: 0,
-                samples: Arc::from(vec![1].into_boxed_slice()),
+                samples: Arc::from(vec![1.0].into_boxed_slice()),
                 format: AudioFormat {
                     codec: Codec::Pcm,
                     sample_rate: 48_000,
@@ -3566,14 +3568,14 @@ mod tests {
         let format = test_format();
         let valid = AudioBuffer {
             timestamp: 0,
-            samples: Arc::from(vec![0; 4].into_boxed_slice()),
+            samples: Arc::from(vec![0.0; 4].into_boxed_slice()),
             format: format.clone(),
         };
         assert_eq!(validate_enqueue_buffer(&format, &valid), Ok((2, 42)));
 
         let hard_limit = AudioBuffer {
             timestamp: 0,
-            samples: Arc::from(vec![0; 96_000 * 2].into_boxed_slice()),
+            samples: Arc::from(vec![0.0; 96_000 * 2].into_boxed_slice()),
             format: format.clone(),
         };
         assert_eq!(
@@ -3594,7 +3596,7 @@ mod tests {
         );
         let malformed = AudioBuffer {
             timestamp: 0,
-            samples: Arc::from(vec![0; 3].into_boxed_slice()),
+            samples: Arc::from(vec![0.0; 3].into_boxed_slice()),
             format: format.clone(),
         };
         assert_eq!(
@@ -3603,7 +3605,7 @@ mod tests {
         );
         let overflow = AudioBuffer {
             timestamp: i64::MAX,
-            samples: Arc::from(vec![0; 2].into_boxed_slice()),
+            samples: Arc::from(vec![0.0; 2].into_boxed_slice()),
             format,
         };
         assert_eq!(
@@ -3614,7 +3616,7 @@ mod tests {
 
     #[test]
     fn queue_capacity_tracks_pending_current_and_clear() {
-        let buffer = |timestamp, samples: &[i32]| AudioBuffer {
+        let buffer = |timestamp, samples: &[f32]| AudioBuffer {
             timestamp,
             samples: Arc::from(samples),
             format: AudioFormat {
@@ -3623,22 +3625,22 @@ mod tests {
             },
         };
         let mut queue = PlaybackQueue::new();
-        queue.push(buffer(0, &[1, 2, 3, 4]));
-        queue.push(buffer(4_000, &[5, 6, 7, 8]));
+        queue.push(buffer(0, &[1.0, 2.0, 3.0, 4.0]));
+        queue.push(buffer(4_000, &[5.0, 6.0, 7.0, 8.0]));
         assert_eq!(queue.queued_frames(1), 8);
-        for sample in [1, 2, 3] {
+        for sample in [1.0, 2.0, 3.0] {
             assert_eq!(queue.next_frame(1, 1_000), Some(vec![sample]));
         }
         assert_eq!(queue.queued_frames(1), 5);
-        for sample in [4, 5] {
+        for sample in [4.0, 5.0] {
             assert_eq!(queue.next_frame(1, 1_000), Some(vec![sample]));
         }
         assert_eq!(queue.queued_frames(1), 3);
         queue.clear();
         assert_eq!(queue.queued_frames(1), 0);
-        queue.push(buffer(10_000, &[9, 10]));
+        queue.push(buffer(10_000, &[9.0, 10.0]));
         assert_eq!(queue.queued_frames(1), 2);
-        for sample in [9, 10] {
+        for sample in [9.0, 10.0] {
             assert_eq!(queue.next_frame(1, 1_000), Some(vec![sample]));
         }
         assert_eq!(queue.queued_frames(1), 0);
@@ -3647,34 +3649,37 @@ mod tests {
     #[test]
     fn queue_capacity_and_pcm_follow_replacement_and_cursor() {
         // Expected PCM comes from the input ranges, independently of queue accounting.
-        let cases: &[(&str, &[(i64, &[i32])], i64, usize, &[i32])] = &[
+        let cases: &[(&str, &[(i64, &[f32])], i64, usize, &[f32])] = &[
             (
                 "out of order",
-                &[(4_000, &[5, 6, 7, 8]), (0, &[1, 2, 3, 4])],
+                &[(4_000, &[5.0, 6.0, 7.0, 8.0]), (0, &[1.0, 2.0, 3.0, 4.0])],
                 0,
                 8,
-                &[1, 2, 3, 4, 5, 6, 7, 8],
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
             ),
             (
                 "overlap replacement",
-                &[(0, &[1, 2, 3, 4]), (2_000, &[20, 21, 22, 23])],
+                &[
+                    (0, &[1.0, 2.0, 3.0, 4.0]),
+                    (2_000, &[20.0, 21.0, 22.0, 23.0]),
+                ],
                 0,
                 4,
-                &[20, 21, 22, 23],
+                &[20.0, 21.0, 22.0, 23.0],
             ),
             (
                 "stale pending",
-                &[(0, &[1, 2]), (4_000, &[5, 6, 7])],
+                &[(0, &[1.0, 2.0]), (4_000, &[5.0, 6.0, 7.0])],
                 3_000,
                 5,
-                &[5, 6, 7],
+                &[5.0, 6.0, 7.0],
             ),
             (
                 "skip into current",
-                &[(0, &[1, 2, 3, 4]), (4_000, &[5, 6])],
+                &[(0, &[1.0, 2.0, 3.0, 4.0]), (4_000, &[5.0, 6.0])],
                 2_000,
                 6,
-                &[3, 4, 5, 6],
+                &[3.0, 4.0, 5.0, 6.0],
             ),
         ];
         for &(name, buffers, cursor_us, before_frames, expected) in cases {
@@ -3708,8 +3713,8 @@ mod tests {
         // Use distinct sample values so we can verify which buffer was returned.
         // 4800 stereo frames at 48kHz = 100ms per buffer.
         // With cursor at 150ms, the first buffer (ts=0, ends at 100ms) is stale.
-        let stale_samples: Vec<i32> = (0..4800 * 2).map(|_| 111).collect();
-        let fresh_samples: Vec<i32> = (0..4800 * 2).map(|_| 222).collect();
+        let stale_samples: Vec<f32> = (0..4800 * 2).map(|_| 111.0).collect();
+        let fresh_samples: Vec<f32> = (0..4800 * 2).map(|_| 222.0).collect();
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -3726,14 +3731,14 @@ mod tests {
         queue.initialized = true;
 
         // Copy the frame data so we can release the mutable borrow on queue.
-        let frame_data: Vec<i32> = queue
+        let frame_data: Vec<f32> = queue
             .next_frame(2, 48_000)
             .expect("expected a frame")
             .to_vec();
         assert_eq!(queue.current.as_ref().unwrap().timestamp, 200_000);
         // Verify we got the fresh buffer's data, not the stale one
-        assert_eq!(frame_data[0], 222);
-        assert_eq!(frame_data[1], 222);
+        assert_eq!(frame_data[0], 222.0);
+        assert_eq!(frame_data[1], 222.0);
     }
 
     #[test]
@@ -3743,7 +3748,7 @@ mod tests {
 
         // Push out of order: 300, 100, 200
         for ts in [300_000i64, 100_000, 200_000] {
-            let samples = vec![ts as i32; 48]; // 1ms of mono
+            let samples = vec![ts as f32; 48]; // 1ms of mono
             queue.push(AudioBuffer {
                 timestamp: ts,
                 samples: Arc::from(samples.into_boxed_slice()),
@@ -3784,7 +3789,7 @@ mod tests {
 
         // 480 stereo frames = 10ms at 48kHz
         let num_frames = 480;
-        let samples = vec![i32::EQUILIBRIUM; num_frames * 2];
+        let samples = vec![f32::EQUILIBRIUM; num_frames * 2];
         let start_ts = 1_000_000i64; // 1 second
         queue.push(AudioBuffer {
             timestamp: start_ts,
@@ -3813,7 +3818,7 @@ mod tests {
         let format = test_format();
 
         // Push one buffer to initialize the cursor
-        let samples = vec![i32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
+        let samples = vec![f32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
         let start_ts = 1_000_000i64;
         queue.push(AudioBuffer {
             timestamp: start_ts,
@@ -3841,7 +3846,7 @@ mod tests {
 
         // Push a new buffer after the underrun. It should NOT be
         // dropped as stale — the cursor hasn't raced ahead.
-        let fresh_samples: Vec<i32> = (0..480 * 2).map(|_| 999).collect();
+        let fresh_samples: Vec<f32> = (0..480 * 2).map(|_| 999.0).collect();
         queue.push(AudioBuffer {
             timestamp: cursor_after_drain, // starts right where we left off
             samples: Arc::from(fresh_samples.into_boxed_slice()),
@@ -3851,7 +3856,10 @@ mod tests {
         let frame = queue
             .next_frame(2, 48_000)
             .expect("buffer should not be dropped as stale");
-        assert_eq!(frame[0], 999, "should get the fresh buffer, not stale data");
+        assert_eq!(
+            frame[0], 999.0,
+            "should get the fresh buffer, not stale data"
+        );
     }
 
     #[test]
@@ -3862,7 +3870,7 @@ mod tests {
         assert!(!queue.initialized);
         assert_eq!(queue.cursor_us, 0);
 
-        let samples = vec![i32::EQUILIBRIUM; 96];
+        let samples = vec![f32::EQUILIBRIUM; 96];
         queue.push(AudioBuffer {
             timestamp: 500_000,
             samples: Arc::from(samples.into_boxed_slice()),
@@ -3878,7 +3886,7 @@ mod tests {
     fn test_push_does_not_regress_cursor_after_init() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 96];
+        let samples = vec![f32::EQUILIBRIUM; 96];
 
         // First buffer at 500ms — initializes cursor
         queue.push(AudioBuffer {
@@ -3909,7 +3917,7 @@ mod tests {
     fn test_first_playable_cursor_skips_stale_audio() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
+        let samples = vec![f32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -3925,7 +3933,7 @@ mod tests {
     fn test_first_playable_cursor_waits_for_future_audio() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
+        let samples = vec![f32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
 
         queue.push(AudioBuffer {
             timestamp: 20_000,
@@ -3940,7 +3948,7 @@ mod tests {
     fn test_first_playable_cursor_uses_current_buffer() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
+        let samples = vec![f32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -3962,7 +3970,7 @@ mod tests {
     fn test_first_playable_cursor_does_not_rewind_current_buffer() {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
-        let samples = vec![i32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
+        let samples = vec![f32::EQUILIBRIUM; 480 * 2]; // 10ms stereo
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -3992,14 +4000,14 @@ mod tests {
         let mut queue = PlaybackQueue::new();
         let format = test_format();
 
-        let buf_a: Vec<i32> = (0..2400 * 2).map(|_| 111).collect();
-        let buf_b: Vec<i32> = (0..2400 * 2)
+        let buf_a: Vec<f32> = (0..2400 * 2).map(|_| 111.0).collect();
+        let buf_b: Vec<f32> = (0..2400 * 2)
             .map(|i| {
                 // First half (1200 frames) = 222, second half = 333
                 if i < 2400 {
-                    222
+                    222.0
                 } else {
-                    333
+                    333.0
                 }
             })
             .collect();
@@ -4031,7 +4039,7 @@ mod tests {
             .next_frame(2, 48_000)
             .expect("should get a frame from buffer B");
         assert_eq!(
-            frame[0], 333,
+            frame[0], 333.0,
             "expected skip into second half of buffer B (past the overlap), \
              got first half — backward-timestamped audio was replayed"
         );
@@ -4045,8 +4053,8 @@ mod tests {
         let format = test_format();
 
         // 2400 frames = 50ms per buffer. Adjacent, non-overlapping.
-        let samples_a: Vec<i32> = (0..2400 * 2).map(|_| 111).collect();
-        let samples_b: Vec<i32> = (0..2400 * 2).map(|_| 222).collect();
+        let samples_a: Vec<f32> = (0..2400 * 2).map(|_| 111.0).collect();
+        let samples_b: Vec<f32> = (0..2400 * 2).map(|_| 222.0).collect();
 
         // Two consecutive, non-overlapping buffers.
         queue.push(AudioBuffer {
@@ -4070,7 +4078,7 @@ mod tests {
             .next_frame(2, 48_000)
             .expect("should get first frame of buffer B");
         assert_eq!(
-            frame[0], 222,
+            frame[0], 222.0,
             "buffer B should play from the start (no skip needed)"
         );
     }
@@ -4081,7 +4089,7 @@ mod tests {
         let format = test_format();
 
         // Buffer A: 10ms at ts=0 (480 stereo frames)
-        let samples_a: Vec<i32> = (0..480 * 2).map(|_| 111).collect();
+        let samples_a: Vec<f32> = (0..480 * 2).map(|_| 111.0).collect();
         queue.push(AudioBuffer {
             timestamp: 0,
             samples: Arc::from(samples_a.into_boxed_slice()),
@@ -4090,7 +4098,7 @@ mod tests {
         assert_eq!(queue.queue.len(), 1);
 
         // Buffer B: 10ms at ts=5000 (5ms) — overlaps A's range [0, 10000)
-        let samples_b: Vec<i32> = (0..480 * 2).map(|_| 222).collect();
+        let samples_b: Vec<f32> = (0..480 * 2).map(|_| 222.0).collect();
         queue.push(AudioBuffer {
             timestamp: 5_000,
             samples: Arc::from(samples_b.into_boxed_slice()),
@@ -4099,7 +4107,7 @@ mod tests {
 
         // Should replace A, not add a second entry
         assert_eq!(queue.queue.len(), 1);
-        assert_eq!(queue.queue[0].samples[0], 222);
+        assert_eq!(queue.queue[0].samples[0], 222.0);
     }
 
     #[test]
@@ -4109,8 +4117,8 @@ mod tests {
 
         // Two adjacent 5ms chunks (240 stereo frames each).
         // Chunk A: [0, 5000), Chunk B: [5000, 10000) — no overlap.
-        let samples_a: Vec<i32> = (0..240 * 2).map(|_| 111).collect();
-        let samples_b: Vec<i32> = (0..240 * 2).map(|_| 222).collect();
+        let samples_a: Vec<f32> = (0..240 * 2).map(|_| 111.0).collect();
+        let samples_b: Vec<f32> = (0..240 * 2).map(|_| 222.0).collect();
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -4151,7 +4159,7 @@ mod tests {
         let mut ts = 282_697_405_880_i64; // first chunk ts from the field trace
         let mut residue = 0_i64;
         for _ in 0..12 {
-            let samples: Vec<i32> = vec![0; 1102 * 2];
+            let samples: Vec<f32> = vec![0.0; 1102 * 2];
             queue.push(AudioBuffer {
                 timestamp: ts,
                 samples: Arc::from(samples.into_boxed_slice()),
@@ -4196,7 +4204,7 @@ mod tests {
             for _ in 0..16 {
                 queue.push(AudioBuffer {
                     timestamp: ts,
-                    samples: Arc::from(vec![0_i32; frames * 2].into_boxed_slice()),
+                    samples: Arc::from(vec![0_f32; frames * 2].into_boxed_slice()),
                     format: format.clone(),
                 });
                 residue += frames as i64 * 1_000_000;
@@ -4224,7 +4232,7 @@ mod tests {
             codec_header: None,
         };
 
-        let samples_a: Vec<i32> = vec![111; 1102 * 2];
+        let samples_a: Vec<f32> = vec![111.0; 1102 * 2];
         queue.push(AudioBuffer {
             timestamp: 0,
             samples: Arc::from(samples_a.into_boxed_slice()),
@@ -4232,7 +4240,7 @@ mod tests {
         });
         // Chunk A spans [0, 24989). A chunk rebased 1ms back into it
         // overlaps by ~1ms ≫ one frame (23µs): evict A.
-        let samples_b: Vec<i32> = vec![222; 1102 * 2];
+        let samples_b: Vec<f32> = vec![222.0; 1102 * 2];
         queue.push(AudioBuffer {
             timestamp: 23_989,
             samples: Arc::from(samples_b.into_boxed_slice()),
@@ -4249,9 +4257,9 @@ mod tests {
         let format = test_format();
 
         // Buffer A: 10ms at ts=0 — range [0, 10000)
-        let samples_a: Vec<i32> = (0..480 * 2).map(|_| 111).collect();
+        let samples_a: Vec<f32> = (0..480 * 2).map(|_| 111.0).collect();
         // Buffer B: 10ms at ts=12000 — range [12000, 22000). No overlap with A.
-        let samples_b: Vec<i32> = (0..480 * 2).map(|_| 222).collect();
+        let samples_b: Vec<f32> = (0..480 * 2).map(|_| 222.0).collect();
 
         queue.push(AudioBuffer {
             timestamp: 0,
@@ -4269,7 +4277,7 @@ mod tests {
         // Overlaps both A (9000 < 10000 && 0 < 29000) and B (9000 < 22000 && 12000 < 29000).
         // Both stale buffers should be removed — the server will send fresh
         // data for any gaps. Keeping either would cause duplicate audio.
-        let samples_c: Vec<i32> = (0..960 * 2).map(|_| 333).collect();
+        let samples_c: Vec<f32> = (0..960 * 2).map(|_| 333.0).collect();
         queue.push(AudioBuffer {
             timestamp: 9_000,
             samples: Arc::from(samples_c.into_boxed_slice()),
@@ -4278,7 +4286,7 @@ mod tests {
 
         assert_eq!(queue.queue.len(), 1);
         assert_eq!(queue.queue[0].timestamp, 9_000);
-        assert_eq!(queue.queue[0].samples[0], 333);
+        assert_eq!(queue.queue[0].samples[0], 333.0);
     }
 
     #[test]
@@ -4295,8 +4303,8 @@ mod tests {
         let format = test_format();
 
         // Two 5ms adjacent chunks: A at [0, 5000), B at [5000, 10000).
-        let samples_a: Vec<i32> = (0..240 * 2).map(|_| 111).collect();
-        let samples_b: Vec<i32> = (0..240 * 2).map(|_| 222).collect();
+        let samples_a: Vec<f32> = (0..240 * 2).map(|_| 111.0).collect();
+        let samples_b: Vec<f32> = (0..240 * 2).map(|_| 222.0).collect();
 
         // Push the *later* buffer (B) first …
         queue.push(AudioBuffer {
@@ -4342,7 +4350,7 @@ mod tests {
         let format = test_format();
 
         // Distinctive sample values so we can assert *which* frame was returned.
-        let samples: Vec<i32> = (0..48 * 2).map(|_| 111).collect();
+        let samples: Vec<f32> = (0..48 * 2).map(|_| 111.0).collect();
 
         queue.initialized = true;
         queue.cursor_us = 980;
@@ -4356,7 +4364,7 @@ mod tests {
             .next_frame(2, 48_000)
             .expect("last frame should be returned, not discarded");
         // Final stereo frame — indices 94 and 95 of the flat sample array.
-        assert_eq!(frame, &[111, 111]);
+        assert_eq!(frame, &[111.0, 111.0]);
     }
 
     #[test]
@@ -4371,9 +4379,9 @@ mod tests {
         // so it ends at 50000 which is NOT < cursor (50000), surviving
         // the stale-drop. But the skip logic sees ts=49000 < cursor=50000
         // and tries to skip 1ms (48 frames) — exactly the buffer length.
-        let short_samples: Vec<i32> = (0..48 * 2).map(|_| 111).collect();
+        let short_samples: Vec<f32> = (0..48 * 2).map(|_| 111.0).collect();
         // Buffer that starts at cursor: 10ms at ts=50000
-        let ahead_samples: Vec<i32> = (0..480 * 2).map(|_| 222).collect();
+        let ahead_samples: Vec<f32> = (0..480 * 2).map(|_| 222.0).collect();
 
         queue.initialized = true;
         queue.cursor_us = 50_000;
@@ -4394,7 +4402,7 @@ mod tests {
         let frame = queue
             .next_frame(2, 48_000)
             .expect("should return a frame from the next buffer, not panic");
-        assert_eq!(frame[0], 222, "expected frame from the ahead buffer");
+        assert_eq!(frame[0], 222.0, "expected frame from the ahead buffer");
     }
 }
 

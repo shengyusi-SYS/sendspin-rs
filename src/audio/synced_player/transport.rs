@@ -67,7 +67,7 @@ pub(super) fn pipe(
     limit.checked_mul(2)?;
     let windows = limit.checked_add(1)?;
     let samples = frames.checked_mul(channels)?;
-    let one_payload = layout_bytes::<Frame>(frames)?.checked_add(layout_bytes::<i32>(samples)?)?;
+    let one_payload = layout_bytes::<Frame>(frames)?.checked_add(layout_bytes::<f32>(samples)?)?;
     let window_payload_bytes = one_payload.checked_mul(windows)?;
     let slots = layout_bytes::<Window>(limit)?;
     let endpoint_bytes = size_of::<PrepareSide>().checked_add(size_of::<DeviceSide>())?;
@@ -136,7 +136,7 @@ pub(super) fn pipe(
             .checked_add(window.pcm.capacity())?;
         actual_payload = actual_payload
             .checked_add(layout_bytes::<Frame>(window.frames.capacity())?)?
-            .checked_add(layout_bytes::<i32>(window.pcm.capacity())?)?;
+            .checked_add(layout_bytes::<f32>(window.pcm.capacity())?)?;
     }
     prepare.allocation.window_payload_bytes = actual_payload;
     prepare.allocation.requested_bytes_without_arc_headers = actual_payload
@@ -278,7 +278,7 @@ impl DeviceSide {
 mod tests {
     use super::*;
 
-    fn prepare(side: &mut PrepareSide, sample: i32) {
+    fn prepare(side: &mut PrepareSide, sample: f32) {
         let window = side.builder_mut();
         window.pcm[0] = sample;
         window.valid = 1;
@@ -287,13 +287,13 @@ mod tests {
     #[test]
     fn renderer_realtime_transport_paused_reclaimer_preserves_builder_and_resumes() {
         let (mut producer, mut device) = pipe(2, 2, 1).unwrap();
-        prepare(&mut producer, 11);
+        prepare(&mut producer, 11.0);
         assert!(producer.publish());
-        prepare(&mut producer, 22);
+        prepare(&mut producer, 22.0);
         assert!(producer.publish());
-        prepare(&mut producer, 33);
+        prepare(&mut producer, 33.0);
         assert!(!producer.publish());
-        let mut output = [0; 2];
+        let mut output = [0.0; 2];
         assert!(device.return_pending());
         let visible = device.visible();
         assert_eq!(visible, 2);
@@ -302,15 +302,15 @@ mod tests {
             device.advance(1);
             assert!(device.retire());
         }
-        assert_eq!(output, [11, 22]);
+        assert_eq!(output, [11.0, 22.0]);
         assert!(
             !producer.publish(),
             "retired ownership still consumes credits"
         );
-        assert_eq!(producer.builder_mut().pcm[0], 33);
+        assert_eq!(producer.builder_mut().pcm[0], 33.0);
         assert_eq!(producer.reclaim(), 2);
         assert!(producer.publish());
-        assert_eq!(device.peek().unwrap().pcm[0], 33);
+        assert_eq!(device.peek().unwrap().pcm[0], 33.0);
         assert!(device.retire());
         assert_eq!(producer.reclaim(), 1);
     }
@@ -319,23 +319,23 @@ mod tests {
     fn renderer_realtime_transport_partial_window_keeps_offset_until_retirement() {
         let (mut producer, mut device) = pipe(1, 2, 1).unwrap();
         let window = producer.builder_mut();
-        window.pcm.copy_from_slice(&[11, 22]);
+        window.pcm.copy_from_slice(&[11.0, 22.0]);
         window.valid = 2;
         assert!(producer.publish());
-        assert_eq!(device.peek().unwrap().pcm[device.offset()], 11);
+        assert_eq!(device.peek().unwrap().pcm[device.offset()], 11.0);
         device.advance(1);
         // A second device invocation resumes the same window, without taking
         // another credit or changing its offset when a return is unnecessary.
         assert!(device.return_pending());
         assert_eq!(device.visible(), 1);
-        assert_eq!(device.peek().unwrap().pcm[device.offset()], 22);
+        assert_eq!(device.peek().unwrap().pcm[device.offset()], 22.0);
         device.advance(1);
         assert!(device.retire());
         assert_eq!(device.offset(), 0);
         assert_eq!(producer.reclaim(), 1);
-        prepare(&mut producer, 33);
+        prepare(&mut producer, 33.0);
         assert!(producer.publish());
-        assert_eq!(device.peek().unwrap().pcm[device.offset()], 33);
+        assert_eq!(device.peek().unwrap().pcm[device.offset()], 33.0);
     }
 
     #[test]

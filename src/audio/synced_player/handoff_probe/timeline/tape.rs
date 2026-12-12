@@ -115,7 +115,7 @@ struct TapeDevice {
     owner: Option<(crate::audio::RendererOwner, crate::audio::PlayerScope)>,
     pipe: DeviceSide<Tape>,
     checkpoint: Arc<PublishedCheckpoint>,
-    last: Vec<i32>,
+    last: Vec<f32>,
     position: Option<SourcePosition>,
     minimum_epoch: u64,
     sync_timeline: u64,
@@ -133,7 +133,7 @@ impl TapeDevice {
             owner: None,
             pipe,
             checkpoint,
-            last: vec![0; channels],
+            last: vec![0.0; channels],
             position: None,
             minimum_epoch: 0,
             sync_timeline: 0,
@@ -155,7 +155,7 @@ impl TapeDevice {
 
     fn take_frame(
         &mut self,
-        destination: Option<&mut [i32]>,
+        destination: Option<&mut [f32]>,
         visible: &mut usize,
         epoch: u64,
         current: &mut u64,
@@ -236,13 +236,13 @@ impl TapeDevice {
         false
     }
 
-    fn reject_closed(&self, output: &mut [i32]) -> bool {
+    fn reject_closed(&self, output: &mut [f32]) -> bool {
         if self
             .owner
             .as_ref()
             .is_some_and(|(owner, scope)| owner.needs_terminal_check(*scope))
         {
-            output.fill(0);
+            output.fill(0.0);
             self.pipe.gate.end_callback();
             return true;
         }
@@ -271,7 +271,7 @@ impl TapeDevice {
 
     fn render_scheduled(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         presentation_zone_us: Option<i64>,
         measured: bool,
         plans: &super::feedback::PlanMailbox,
@@ -283,7 +283,7 @@ impl TapeDevice {
 
     fn render_scheduled_active(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         presentation_zone_us: Option<i64>,
         measured: bool,
         plans: &super::feedback::PlanMailbox,
@@ -301,7 +301,7 @@ impl TapeDevice {
                 | ScheduledStartOutcome::BoundaryWon { .. },
             ) => {}
             _ => {
-                output.fill(0);
+                output.fill(0.0);
                 self.pipe.gate.end_callback();
                 return None;
             }
@@ -314,7 +314,7 @@ impl TapeDevice {
 
     fn render_validated_plan(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         endpoint_now: i64,
         plans: &super::feedback::ValidatedPlanMailbox,
@@ -331,7 +331,7 @@ impl TapeDevice {
 
     fn render_validated_active(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         endpoint_now: i64,
         plans: &super::feedback::ValidatedPlanMailbox,
@@ -359,7 +359,7 @@ impl TapeDevice {
 
     fn render_validated_feedback(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         captured_at: std::time::Instant,
         presentation: Option<std::time::Instant>,
         endpoint_now: i64,
@@ -407,7 +407,7 @@ impl TapeDevice {
 
     fn render_feedback(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         presentation: Option<std::time::Instant>,
         plans: &super::feedback::PlanMailbox,
         feedback: &mut rtrb::Producer<super::feedback::Observation>,
@@ -440,7 +440,7 @@ impl TapeDevice {
 
     fn render_published(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         plans: &super::feedback::PlanMailbox,
     ) -> usize {
@@ -454,7 +454,7 @@ impl TapeDevice {
         missing
     }
 
-    fn render(&mut self, output: &mut [i32], measured: bool, wanted: CorrectionSchedule) -> usize {
+    fn render(&mut self, output: &mut [f32], measured: bool, wanted: CorrectionSchedule) -> usize {
         self.pipe.gate.begin_callback();
         if self.reject_closed(output) {
             return output.len() / self.last.len();
@@ -466,7 +466,7 @@ impl TapeDevice {
 
     fn render_active(
         &mut self,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         wanted: CorrectionSchedule,
     ) -> usize {
@@ -503,7 +503,7 @@ impl TapeDevice {
         if cleared {
             self.latency_floor = None;
             self.position = None;
-            self.last.fill(0);
+            self.last.fill(0.0);
             self.schedule = CorrectionSchedule::default();
             self.insert_counter = 0;
             self.drop_counter = 0;
@@ -564,7 +564,7 @@ impl TapeDevice {
             } else if step == 2 {
                 destination.copy_from_slice(&self.last);
             } else {
-                destination.fill(0);
+                destination.fill(0.0);
                 missing += 1;
             }
         }
@@ -589,7 +589,7 @@ impl TapeDevice {
 #[test]
 fn realtime_handoff_probe_tape_actual_fallback_keeps_pcm_and_resumes_cadence() {
     for error in [10_000, -10_000] {
-        let samples: Vec<i32> = (1..=503).collect();
+        let samples: Vec<f32> = (1..=503).map(|s| s as f32).collect();
         let mut preparation = Preparation::with_window_frames(vec![(1, source_pcm(&samples))], 512);
         let checkpoint = Arc::new(PublishedCheckpoint::new(1));
         let (mut producer, pipe) = pipe_for::<Tape>(1);
@@ -598,16 +598,16 @@ fn realtime_handoff_probe_tape_actual_fallback_keeps_pcm_and_resumes_cadence() {
             .publish(prepare_tape(&mut preparation, 0, 0, 503))
             .is_ok());
         let schedule = CorrectionPlanner::new().plan(error, 1_000, false);
-        let mut prefix = [0; 499];
+        let mut prefix = [0.0; 499];
         assert_eq!(device.render(&mut prefix, true, schedule), 0);
-        assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 1));
-        let mut fallback = [0];
+        assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 1.0));
+        let mut fallback = [0.0];
         assert_eq!(device.render(&mut fallback, false, schedule), 0);
-        assert_eq!(fallback, [500]);
+        assert_eq!(fallback, [500.0]);
         assert_eq!(device.pipe.progress.load(Ordering::Acquire), 500);
-        let mut resumed = [0];
+        let mut resumed = [0.0];
         assert_eq!(device.render(&mut resumed, true, schedule), 0);
-        assert_eq!(resumed, if error > 0 { [502] } else { [500] });
+        assert_eq!(resumed, if error > 0 { [502.0] } else { [500.0] });
         assert_eq!(
             device.pipe.progress.load(Ordering::Acquire),
             if error > 0 { 502 } else { 500 }
@@ -644,7 +644,7 @@ fn realtime_handoff_probe_tape_overlap_and_clear_use_actual_source_position() {
             .control
             .store((1u64 << 40) << EPOCH_SHIFT, Ordering::Release);
         let schedule = CorrectionSchedule::default();
-        for (timestamp, samples) in [(0, [1, 2, 3, 4]), (4_000, [10, 11, 12, 13])] {
+        for (timestamp, samples) in [(0, [1.0, 2.0, 3.0, 4.0]), (4_000, [10.0, 11.0, 12.0, 13.0])] {
             let mut source = source_pcm(&samples);
             source.timestamp = timestamp;
             assert!(matches!(
@@ -656,8 +656,8 @@ fn realtime_handoff_probe_tape_overlap_and_clear_use_actual_source_position() {
         assert!(producer
             .publish(prepare_tape(&mut preparation, view.epoch(), 0, 8))
             .is_ok());
-        assert_eq!(device.render(&mut [0], true, schedule), 0);
-        let mut replacement = source_pcm(&[50, 51, 52, 53]);
+        assert_eq!(device.render(&mut [0.0], true, schedule), 0);
+        let mut replacement = source_pcm(&[50.0, 51.0, 52.0, 53.0]);
         replacement.timestamp = 4_000;
         assert_eq!(
             ledger
@@ -672,9 +672,9 @@ fn realtime_handoff_probe_tape_overlap_and_clear_use_actual_source_position() {
         assert!(producer
             .publish(prepare_tape(&mut preparation, view.epoch(), 1, 7))
             .is_ok());
-        let mut rest = [0; 7];
+        let mut rest = [0.0; 7];
         assert_eq!(device.render(&mut rest, false, schedule), 0);
-        assert_eq!(rest, [2, 3, 4, 50, 51, 52, 53]);
+        assert_eq!(rest, [2.0, 3.0, 4.0, 50.0, 51.0, 52.0, 53.0]);
         ledger.try_reconcile(&device.pipe.gate).unwrap();
         assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(8));
         assert_eq!(
@@ -691,16 +691,16 @@ fn realtime_handoff_probe_tape_overlap_and_clear_use_actual_source_position() {
             Ok(RendererOperationOutcome::Applied)
         );
         assert!(matches!(
-            ledger.try_enqueue(source_pcm(&[9, 8]), &device.pipe.gate, || {}),
+            ledger.try_enqueue(source_pcm(&[9.0, 8.0]), &device.pipe.gate, || {}),
             Ok(EnqueueOutcome::Accepted { .. })
         ));
         let (view, mut preparation) = ledger.preparation(&device.pipe.gate).unwrap();
         assert!(producer
             .publish(prepare_tape(&mut preparation, view.epoch(), 8, 2))
             .is_ok());
-        let mut fresh = [0; 2];
+        let mut fresh = [0.0; 2];
         assert_eq!(device.render(&mut fresh, false, schedule), 0);
-        assert_eq!(fresh, [9, 8]);
+        assert_eq!(fresh, [9.0, 8.0]);
         ledger.try_reconcile(&device.pipe.gate).unwrap();
         assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(10));
         assert_eq!(producer.reclaim(), 1);
@@ -730,7 +730,7 @@ fn realtime_handoff_probe_tape_terminal_joins_active_reader_before_ack_and_drop(
     let (published_tx, published_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel();
     let preparation = thread::spawn(move || {
-        let mut cursor = Preparation::new(vec![(1, source_pcm(&[10, 20, 30, 40]))]);
+        let mut cursor = Preparation::new(vec![(1, source_pcm(&[10.0, 20.0, 30.0, 40.0]))]);
         let mut tape = prepare_tape(&mut cursor, 0, 0, 4);
         tape.span.lifetime = Some(DropWitness(dropped_tx));
         assert!(producer.publish(tape).is_ok());
@@ -745,7 +745,7 @@ fn realtime_handoff_probe_tape_terminal_joins_active_reader_before_ack_and_drop(
         device.pipe.gate.begin_callback();
         entered_tx.send(()).unwrap();
         resume_rx.recv().unwrap();
-        let mut output = [0; 3];
+        let mut output = [0.0; 3];
         assert_eq!(
             device.render_active(&mut output, false, CorrectionSchedule::default()),
             0
@@ -780,7 +780,7 @@ fn realtime_handoff_probe_tape_terminal_joins_active_reader_before_ack_and_drop(
     let TerminalOutcome::Won(finalization) = owner.teardown(scope) else {
         panic!("first finalizer wins")
     };
-    assert_eq!(observed_rx.recv().unwrap(), [10, 20, 30]);
+    assert_eq!(observed_rx.recv().unwrap(), [10.0, 20.0, 30.0]);
     assert_eq!(actual.load(Ordering::Acquire), 3);
     assert_eq!(dropped_rx.recv().unwrap(), thread::current().id());
     assert!(finalization.ack.callback_stopped());
@@ -830,7 +830,7 @@ fn realtime_handoff_probe_tape_terminal_discards_queued_feedback_without_next_ca
     let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
     device.owner = Some((owner.clone(), scope));
     let (dropped_tx, dropped_rx) = mpsc::channel();
-    let mut source = Preparation::new(vec![(1, source_pcm(&[1, 2, 3]))]);
+    let mut source = Preparation::new(vec![(1, source_pcm(&[1.0, 2.0, 3.0]))]);
     let mut tape = prepare_tape(&mut source, 0, 0, 3);
     tape.span.lifetime = Some(DropWitness(dropped_tx));
     assert!(producer.publish(tape).is_ok());
@@ -856,7 +856,7 @@ fn realtime_handoff_probe_tape_terminal_discards_queued_feedback_without_next_ca
         (producer, discarded.input.serial)
     });
     let mut reader = ValidatedPlanReader::default();
-    let mut output = [0];
+    let mut output = [0.0];
     for frame in 0..2 {
         let timestamp = origin + Duration::from_micros(frame * 1000);
         assert_eq!(
@@ -871,7 +871,7 @@ fn realtime_handoff_probe_tape_terminal_discards_queued_feedback_without_next_ca
             ),
             (0, true)
         );
-        assert_eq!(output, [frame as i32 + 1]);
+        assert_eq!(output, [frame as f32 + 1.0]);
         if frame == 0 {
             process_tx.send(()).unwrap();
             processed_rx.recv().unwrap();
@@ -929,12 +929,12 @@ fn realtime_handoff_probe_tape_settled_observation_survives_full_channel_and_mod
     let origin = Instant::now();
     let (mut producer, pipe) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source = Preparation::new(vec![(1, source_pcm(&[1, 2, 3]))]);
+    let mut source = Preparation::new(vec![(1, source_pcm(&[1.0, 2.0, 3.0]))]);
     assert!(producer.publish(prepare_tape(&mut source, 0, 0, 3)).is_ok());
     let plans = ValidatedPlanMailbox::default();
     let mut reader = ValidatedPlanReader::default();
     let (mut tx, mut rx) = rtrb::RingBuffer::new(1);
-    let mut output = [0];
+    let mut output = [0.0];
     plans.publish(
         0,
         Some(CorrectionSchedule::default()),
@@ -972,7 +972,7 @@ fn realtime_handoff_probe_tape_settled_observation_survives_full_channel_and_mod
         ),
         (0, false)
     );
-    assert_eq!(output, [2]);
+    assert_eq!(output, [2.0]);
     assert_eq!(
         reader.reset_epoch(),
         0,
@@ -1001,16 +1001,22 @@ fn realtime_handoff_probe_tape_settled_observation_survives_full_channel_and_mod
     );
     assert_eq!(recovered.input.presentation, None);
     assert_eq!(recovered.input.serial, 3);
-    assert_eq!(output, [3]);
+    assert_eq!(output, [3.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 3);
 }
 
 #[test]
 fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_replaying_source() {
     for channels in [1usize, 2] {
-        let samples: Vec<i32> = (1..=1_010)
+        let samples: Vec<f32> = (1..=1_010)
             .flat_map(|frame| {
-                (0..channels).map(move |channel| if channel == 0 { frame } else { -frame })
+                (0..channels).map(move |channel| {
+                    if channel == 0 {
+                        frame as f32
+                    } else {
+                        -frame as f32
+                    }
+                })
             })
             .collect();
         let mut source = source_pcm(&samples);
@@ -1026,7 +1032,7 @@ fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_rep
         let drop_plan = CorrectionPlanner::new().plan(10_000, 1_000, false);
         let insert_plan = CorrectionPlanner::new().plan(-10_000, 1_000, true);
         assert!(insert_plan.insert_every_n_frames > 0);
-        let mut prefix = vec![0; 499 * channels];
+        let mut prefix = vec![0.0; 499 * channels];
         assert_eq!(device.render(&mut prefix, true, drop_plan), 0);
         assert_eq!(prefix, samples[..499 * channels]);
         let snapshot = device
@@ -1040,7 +1046,7 @@ fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_rep
         let mut rebuilding = canonical.fork_actual();
         // Preparation took its snapshot before the next callback. Both the
         // reader position and the correction plan change before publication.
-        let mut fallback = vec![0; 2 * channels];
+        let mut fallback = vec![0.0; 2 * channels];
         assert_eq!(device.render(&mut fallback, false, insert_plan), 0);
         assert_eq!(fallback, samples[499 * channels..501 * channels]);
         assert_eq!(device.schedule, drop_plan);
@@ -1052,7 +1058,7 @@ fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_rep
                 510
             ))
             .is_ok());
-        let mut changed = vec![0; 500 * channels];
+        let mut changed = vec![0.0; 500 * channels];
         assert_eq!(device.render(&mut changed, true, insert_plan), 0);
         let mut expected = samples[501 * channels..1_000 * channels].to_vec();
         expected.extend_from_slice(&samples[999 * channels..1_000 * channels]);
@@ -1060,7 +1066,7 @@ fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_rep
         assert_eq!(device.pipe.progress.load(Ordering::Acquire), 1_000);
         assert_eq!(device.insert_counter, 500);
         assert_eq!(producer.reclaim(), 1);
-        let mut next = vec![0; channels];
+        let mut next = vec![0.0; channels];
         assert_eq!(device.render(&mut next, true, insert_plan), 0);
         assert_eq!(next, samples[1_000 * channels..1_001 * channels]);
         assert_eq!(device.pipe.progress.load(Ordering::Acquire), 1_001);
@@ -1070,7 +1076,7 @@ fn realtime_handoff_probe_tape_plan_change_after_snapshot_reuses_pcm_without_rep
 #[test]
 fn realtime_handoff_probe_tape_clear_commit_invalidates_phase_before_checkpoint_cleanup() {
     for length in [499, 503] {
-        let samples: Vec<i32> = (1..=length as i32).collect();
+        let samples: Vec<f32> = (1..=length as i32).map(|s| s as f32).collect();
         let mut preparation = Preparation::with_window_frames(vec![(1, source_pcm(&samples))], 512);
         let (mut producer, pipe) = pipe_for::<Tape>(1);
         let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
@@ -1078,16 +1084,16 @@ fn realtime_handoff_probe_tape_clear_commit_invalidates_phase_before_checkpoint_
             .publish(prepare_tape(&mut preparation, 0, 0, length))
             .is_ok());
         let schedule = CorrectionPlanner::new().plan(-10_000, 1_000, false);
-        assert_eq!(device.render(&mut [0; 499], true, schedule), 0);
+        assert_eq!(device.render(&mut [0.0; 499], true, schedule), 0);
         assert_eq!(device.insert_counter, 1);
         let view = device.pipe.gate.observe().unwrap();
         // Exact protocol interval inside SourceLedger::try_clear_with: the clear
         // CAS is visible but the non-RT checkpoint cleanup has not executed yet.
         device.pipe.gate.clear(view).unwrap();
         assert!(device.checkpoint.is_valid());
-        let mut output = [-1];
+        let mut output = [-1.0];
         assert_eq!(device.render(&mut output, true, schedule), 1);
-        assert_eq!(output, [0], "no replay of pre-clear last frame");
+        assert_eq!(output, [0.0], "no replay of pre-clear last frame");
         assert!(
             device.position.is_none(),
             "no old position may be republished"
@@ -1102,7 +1108,10 @@ fn realtime_handoff_probe_tape_clear_commit_invalidates_phase_before_checkpoint_
 fn realtime_handoff_probe_tape_paused_reclaim_drains_all_credits_then_resumes() {
     let (mut producer, pipe) = pipe_for::<Tape>(3);
     let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut preparation = Preparation::new(vec![(1, source_pcm(&[1, 2, 3, 4, 5, 6, 7, 8]))]);
+    let mut preparation = Preparation::new(vec![(
+        1,
+        source_pcm(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+    )]);
     let (dropped_tx, dropped_rx) = mpsc::channel();
     for base in [0, 2, 4] {
         let mut tape = prepare_tape(&mut preparation, 0, base, 2);
@@ -1111,12 +1120,12 @@ fn realtime_handoff_probe_tape_paused_reclaim_drains_all_credits_then_resumes() 
     }
     // Neither prepare nor reclaim runs during this render. All three credits
     // may retire; the seventh output frame is actual exhaustion, not contention.
-    let mut output = [0; 7];
+    let mut output = [0.0; 7];
     assert_eq!(
         device.render(&mut output, false, CorrectionSchedule::default()),
         1
     );
-    assert_eq!(output, [1, 2, 3, 4, 5, 6, 0]);
+    assert_eq!(output, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 6);
     assert!(dropped_rx.try_recv().is_err());
     assert!(device.pipe.pending_return.is_none());
@@ -1131,12 +1140,12 @@ fn realtime_handoff_probe_tape_paused_reclaim_drains_all_credits_then_resumes() 
         assert_eq!(dropped_rx.recv().unwrap(), thread::current().id());
     }
     assert!(producer.publish(pending).is_ok());
-    let mut resumed = [0; 2];
+    let mut resumed = [0.0; 2];
     assert_eq!(
         device.render(&mut resumed, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(resumed, [7, 8]);
+    assert_eq!(resumed, [7.0, 8.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 8);
     assert_eq!(producer.reclaim(), 1);
 }
@@ -1154,7 +1163,7 @@ fn realtime_handoff_probe_tape_single_preparer_retains_pending_and_replaces_view
         source_base: 0,
     };
     producer.reset(0, 0, || {
-        Preparation::with_window_frames(vec![(1, source_pcm(&[1, 2, 3, 4]))], 2)
+        Preparation::with_window_frames(vec![(1, source_pcm(&[1.0, 2.0, 3.0, 4.0]))], 2)
     });
     assert!(
         producer.pump(usize::MAX),
@@ -1173,29 +1182,29 @@ fn realtime_handoff_probe_tape_single_preparer_retains_pending_and_replaces_view
             "failed publication must not build further windows"
         );
     }
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(
         device.render(&mut output, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(output, [1, 2]);
+    assert_eq!(output, [1.0, 2.0]);
     assert_eq!(producer.pipe.reclaim(), 1);
     assert!(producer.pump(2));
     assert_eq!(
         device.render(&mut output, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(output, [3, 4]);
+    assert_eq!(output, [3.0, 4.0]);
     assert_eq!(producer.pipe.reclaim(), 1);
     // Lazy snapshot creation sees the previous view's PCM already released.
-    let old_pcm: Arc<[i32]> = Arc::from([9, 10]);
+    let old_pcm: Arc<[f32]> = Arc::from([9.0, 10.0]);
     let weak = Arc::downgrade(&old_pcm);
     let mut old = source_pcm(&[]);
     old.samples = old_pcm;
     producer.reset(0, 4, || Preparation::new(vec![(2, old)]));
     producer.reset(1, 4, || {
         assert!(weak.upgrade().is_none());
-        Preparation::new(vec![(3, source_pcm(&[11, 12]))])
+        Preparation::new(vec![(3, source_pcm(&[11.0, 12.0]))])
     });
     assert!(producer.pending.is_none());
     assert_eq!(producer.source_base, 4);
@@ -1219,20 +1228,20 @@ fn realtime_handoff_probe_tape_preparer_uses_ledger_for_append_overlap_and_clear
         source_base: 0,
     };
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[1, 2, 3, 4]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[1.0, 2.0, 3.0, 4.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     assert_eq!(
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 8),
         Ok(true)
     );
-    let mut first = [0];
+    let mut first = [0.0];
     assert_eq!(
         device.render(&mut first, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(first, [1]);
-    let mut append = source_pcm(&[10, 11]);
+    assert_eq!(first, [1.0]);
+    let mut append = source_pcm(&[10.0, 11.0]);
     append.timestamp = 4_000;
     assert!(matches!(
         ledger.try_enqueue(append, &device.pipe.gate, || {}),
@@ -1242,7 +1251,7 @@ fn realtime_handoff_probe_tape_preparer_uses_ledger_for_append_overlap_and_clear
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 8),
         Ok(true)
     );
-    let mut replacement = source_pcm(&[50, 51]);
+    let mut replacement = source_pcm(&[50.0, 51.0]);
     replacement.timestamp = 4_000;
     assert!(matches!(
         ledger.try_enqueue(replacement, &device.pipe.gate, || {}),
@@ -1253,42 +1262,42 @@ fn realtime_handoff_probe_tape_preparer_uses_ledger_for_append_overlap_and_clear
         Ok(false)
     );
     assert!(producer.pending.is_some());
-    let mut tail = [0; 3];
+    let mut tail = [0.0; 3];
     assert_eq!(
         device.render(&mut tail, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(tail, [2, 3, 4]);
+    assert_eq!(tail, [2.0, 3.0, 4.0]);
     assert_eq!(producer.pipe.reclaim(), 1);
     assert_eq!(
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 8),
         Ok(true)
     );
-    let mut replaced = [0; 2];
+    let mut replaced = [0.0; 2];
     assert_eq!(
         device.render(&mut replaced, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(replaced, [50, 51]);
+    assert_eq!(replaced, [50.0, 51.0]);
     assert_eq!(producer.pipe.reclaim(), 2);
     assert_eq!(
         ledger.try_clear(&device.pipe.gate),
         Ok(RendererOperationOutcome::Applied)
     );
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[9, 8]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[9.0, 8.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     assert_eq!(
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 8),
         Ok(true)
     );
-    let mut fresh = [0; 2];
+    let mut fresh = [0.0; 2];
     assert_eq!(
         device.render(&mut fresh, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(fresh, [9, 8]);
+    assert_eq!(fresh, [9.0, 8.0]);
     ledger.try_reconcile(&device.pipe.gate).unwrap();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(8));
     assert_eq!(
@@ -1319,9 +1328,9 @@ fn realtime_handoff_probe_tape_reanchor_retires_expired_current_and_resumes_actu
         source_base: 0,
     };
     for (timestamp, pcm) in [
-        (0, [1, 2, 3, 4]),
-        (10_000, [10, 11, 12, 13]),
-        (20_000, [20, 21, 22, 23]),
+        (0, [1.0, 2.0, 3.0, 4.0]),
+        (10_000, [10.0, 11.0, 12.0, 13.0]),
+        (20_000, [20.0, 21.0, 22.0, 23.0]),
     ] {
         let mut source = source_pcm(&pcm);
         source.timestamp = timestamp;
@@ -1334,23 +1343,23 @@ fn realtime_handoff_probe_tape_reanchor_retires_expired_current_and_resumes_actu
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 16),
         Ok(true)
     );
-    let mut first = [0];
+    let mut first = [0.0];
     assert_eq!(
         device.render(&mut first, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(first, [1]);
+    assert_eq!(first, [1.0]);
     assert_eq!(ledger.try_reanchor(&device.pipe.gate, 20_000), Ok(()));
     assert_eq!(
         producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 16),
         Ok(true)
     );
-    let mut tail = [0; 4];
+    let mut tail = [0.0; 4];
     assert_eq!(
         device.render(&mut tail, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(tail, [20, 21, 22, 23]);
+    assert_eq!(tail, [20.0, 21.0, 22.0, 23.0]);
     let actual = device
         .checkpoint
         .read(&device.pipe.gate, &device.pipe.progress)
@@ -1390,7 +1399,7 @@ fn realtime_handoff_probe_tape_reanchor_only_skipped_sources_releases_capacity_w
         source_base: 0,
     };
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[1, 2, 3, 4]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[1.0, 2.0, 3.0, 4.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     assert_eq!(
@@ -1403,12 +1412,12 @@ fn realtime_handoff_probe_tape_reanchor_only_skipped_sources_releases_capacity_w
         Ok(true),
         "publish skipped-source position even with no PCM"
     );
-    let mut output = [-1; 2];
+    let mut output = [-1.0; 2];
     assert_eq!(
         device.render(&mut output, false, CorrectionSchedule::default()),
         2
     );
-    assert_eq!(output, [0, 0]);
+    assert_eq!(output, [0.0, 0.0]);
     ledger.try_reconcile(&device.pipe.gate).unwrap();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(0));
     assert_eq!(
@@ -1425,7 +1434,7 @@ fn realtime_handoff_probe_tape_reanchor_only_skipped_sources_releases_capacity_w
         Ok(false),
         "no repeated empty publications"
     );
-    let mut next = source_pcm(&[9, 8]);
+    let mut next = source_pcm(&[9.0, 8.0]);
     next.timestamp = 20_000;
     assert!(matches!(
         ledger.try_enqueue(next, &device.pipe.gate, || {}),
@@ -1439,7 +1448,7 @@ fn realtime_handoff_probe_tape_reanchor_only_skipped_sources_releases_capacity_w
         device.render(&mut output, false, CorrectionSchedule::default()),
         0
     );
-    assert_eq!(output, [9, 8]);
+    assert_eq!(output, [9.0, 8.0]);
     ledger.try_reconcile(&device.pipe.gate).unwrap();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(2));
 }
@@ -1449,21 +1458,26 @@ fn realtime_handoff_probe_tape_published_plan_respects_timeline_and_model_invali
     let plans = super::feedback::PlanMailbox::default();
     let (mut producer, reader) = pipe_for::<Tape>(2);
     let mut device = TapeDevice::new(reader, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source =
-        Preparation::with_window_frames(vec![(1, source_pcm(&(1..=503).collect::<Vec<_>>()))], 512);
+    let mut source = Preparation::with_window_frames(
+        vec![(
+            1,
+            source_pcm(&(1..=503).map(|s| s as f32).collect::<Vec<_>>()),
+        )],
+        512,
+    );
     assert!(producer
         .publish(prepare_tape(&mut source, 0, 0, 503))
         .is_ok());
     let correcting = CorrectionPlanner::new().plan(-10_000, 1_000, false);
     plans.publish(0, Some(correcting));
-    assert_eq!(device.render_published(&mut [0; 499], true, &plans), 0);
+    assert_eq!(device.render_published(&mut [0.0; 499], true, &plans), 0);
     assert_eq!(device.insert_counter, 1);
     // Missing actual timestamp preserves phase; explicit model invalidation
     // must clear it even on this same fallback path.
     plans.publish(0, None);
-    let mut frame = [0];
+    let mut frame = [0.0];
     assert_eq!(device.render_published(&mut frame, false, &plans), 0);
-    assert_eq!(frame, [500]);
+    assert_eq!(frame, [500.0]);
     assert_eq!(device.schedule, CorrectionSchedule::default());
     plans.publish(0, Some(correcting));
     let cleared = device
@@ -1471,12 +1485,12 @@ fn realtime_handoff_probe_tape_published_plan_respects_timeline_and_model_invali
         .gate
         .clear(device.pipe.gate.observe().unwrap())
         .unwrap();
-    let mut fresh = Preparation::new(vec![(2, source_pcm(&[9, 8]))]);
+    let mut fresh = Preparation::new(vec![(2, source_pcm(&[9.0, 8.0]))]);
     assert!(producer
         .publish(prepare_tape(&mut fresh, cleared.epoch(), 500, 2))
         .is_ok());
     assert_eq!(device.render_published(&mut frame, true, &plans), 0);
-    assert_eq!(frame, [9]);
+    assert_eq!(frame, [9.0]);
     assert_eq!(
         device.schedule,
         CorrectionSchedule::default(),
@@ -1490,7 +1504,7 @@ fn realtime_handoff_probe_tape_published_plan_respects_timeline_and_model_invali
         .replace(device.pipe.gate.observe().unwrap())
         .unwrap();
     assert_eq!(device.render_published(&mut frame, true, &plans), 0);
-    assert_eq!(frame, [8]);
+    assert_eq!(frame, [8.0]);
     assert_eq!(device.schedule, correcting);
     assert_eq!(producer.reclaim(), 2);
     let reanchored = device
@@ -1498,12 +1512,12 @@ fn realtime_handoff_probe_tape_published_plan_respects_timeline_and_model_invali
         .gate
         .reanchor(device.pipe.gate.observe().unwrap())
         .unwrap();
-    let mut later = Preparation::new(vec![(3, source_pcm(&[7]))]);
+    let mut later = Preparation::new(vec![(3, source_pcm(&[7.0]))]);
     assert!(producer
         .publish(prepare_tape(&mut later, reanchored.epoch(), 502, 1))
         .is_ok());
     assert_eq!(device.render_published(&mut frame, true, &plans), 0);
-    assert_eq!(frame, [7]);
+    assert_eq!(frame, [7.0]);
     assert_eq!(
         device.schedule,
         CorrectionSchedule::default(),
@@ -1552,7 +1566,7 @@ fn realtime_handoff_probe_tape_cross_clock_feedback_drives_actual_correction_and
     let mut feedback = Feedback::new();
     let (mut producer, reader) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(reader, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source = source_pcm(&(1..=610).collect::<Vec<_>>());
+    let mut source = source_pcm(&(1..=610).map(|s| s as f32).collect::<Vec<_>>());
     source.timestamp = 10_100_000;
     let mut preparation = Preparation::with_window_frames(vec![(1, source)], 1024);
     assert!(producer
@@ -1569,18 +1583,18 @@ fn realtime_handoff_probe_tape_cross_clock_feedback_drives_actual_correction_and
             presentation: Some(origin + Duration::from_micros(10_010_000 + (serial - 1) * 1_000)),
             actual_schedule: device.schedule,
         };
-        let mut frame = [0];
+        let mut frame = [0.0];
         assert_eq!(device.render_published(&mut frame, true, &plans), 0);
-        assert_eq!(frame, [serial as i32]);
+        assert_eq!(frame, [serial as f32]);
         feedback.publish_observation(&sync, observation, 0, device.sync_timeline, &plans);
     }
     assert_eq!(plans.read(0).unwrap().unwrap().drop_every_n_frames, 500);
-    let mut prefix = [0; 499];
+    let mut prefix = [0.0; 499];
     assert_eq!(device.render_published(&mut prefix, true, &plans), 0);
-    assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 102));
-    let mut frame = [0];
+    assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 102.0));
+    let mut frame = [0.0];
     assert_eq!(device.render_published(&mut frame, true, &plans), 0);
-    assert_eq!(frame, [602]);
+    assert_eq!(frame, [602.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 602);
     clock.now.store(14_002_001, Ordering::Release);
     assert!(!sync.is_synchronized());
@@ -1600,7 +1614,7 @@ fn realtime_handoff_probe_tape_cross_clock_feedback_drives_actual_correction_and
     );
     assert_eq!(plans.read(0), Some(None));
     assert_eq!(device.render_published(&mut frame, false, &plans), 0);
-    assert_eq!(frame, [603]);
+    assert_eq!(frame, [603.0]);
     assert_eq!(device.schedule, CorrectionSchedule::default());
 }
 
@@ -1615,7 +1629,7 @@ fn realtime_handoff_probe_tape_reuses_owner_close_and_scope_fence_without_consum
     let mut device = TapeDevice::new(reader, checkpoint, 1);
     device.owner = Some((ledger.owner.clone(), ledger.scope));
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[1, 2]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[1.0, 2.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     let (view, mut source) = ledger.preparation(&device.pipe.gate).unwrap();
@@ -1626,15 +1640,15 @@ fn realtime_handoff_probe_tape_reuses_owner_close_and_scope_fence_without_consum
         ledger.owner.close(ledger.scope),
         RendererOperationOutcome::Applied
     );
-    let mut output = [-1; 2];
+    let mut output = [-1.0; 2];
     assert_eq!(
         device.render(&mut output, false, CorrectionSchedule::default()),
         2
     );
-    assert_eq!(output, [0, 0]);
+    assert_eq!(output, [0.0, 0.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 0);
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[3]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[3.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Closed)
     ));
     // Scope replacement is permitted by the real owner only after finalization.
@@ -1643,12 +1657,12 @@ fn realtime_handoff_probe_tape_reuses_owner_close_and_scope_fence_without_consum
     let replacement = ledger.owner.mint_scope().unwrap();
     assert_ne!(replacement, ledger.scope);
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[4]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[4.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::StaleScope)
     ));
     let plans = super::feedback::PlanMailbox::default();
     assert_eq!(device.render_published(&mut output, true, &plans), 2);
-    assert_eq!(output, [0, 0]);
+    assert_eq!(output, [0.0, 0.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 0);
 }
 
@@ -1659,18 +1673,18 @@ fn realtime_handoff_probe_tape_start_boundary_and_cancel_control_actual_pcm_cons
     for cancelled in [false, true] {
         let (mut producer, reader) = pipe_for::<Tape>(1);
         let mut device = TapeDevice::new(reader, Arc::new(PublishedCheckpoint::new(1)), 1);
-        let mut source = Preparation::new(vec![(1, source_pcm(&[10, 20]))]);
+        let mut source = Preparation::new(vec![(1, source_pcm(&[10.0, 20.0]))]);
         assert!(producer.publish(prepare_tape(&mut source, 0, 0, 2)).is_ok());
         let start = StartAuthority::default();
         assert_eq!(start.arm(100), ScheduledArmOutcome::Armed);
         let plans = super::feedback::PlanMailbox::default();
-        let mut output = [-1];
+        let mut output = [-1.0];
         for presentation in [None, Some(99)] {
             assert_eq!(
                 device.render_scheduled(&mut output, presentation, true, &plans, &start),
                 None
             );
-            assert_eq!(output, [0]);
+            assert_eq!(output, [0.0]);
             assert_eq!(device.pipe.progress.load(Ordering::Acquire), 0);
             assert_eq!(producer.reclaim(), 0);
         }
@@ -1681,7 +1695,7 @@ fn realtime_handoff_probe_tape_start_boundary_and_cancel_control_actual_pcm_cons
             device.render_scheduled(&mut output, Some(100), true, &plans, &start),
             if cancelled { None } else { Some(0) }
         );
-        assert_eq!(output, if cancelled { [0] } else { [10] });
+        assert_eq!(output, if cancelled { [0.0] } else { [10.0] });
         if !cancelled {
             assert_eq!(start.cancel(), Err(100));
         }
@@ -1689,7 +1703,7 @@ fn realtime_handoff_probe_tape_start_boundary_and_cancel_control_actual_pcm_cons
             device.render_scheduled(&mut output, None, false, &plans, &start),
             if cancelled { None } else { Some(0) }
         );
-        assert_eq!(output, if cancelled { [0] } else { [20] });
+        assert_eq!(output, if cancelled { [0.0] } else { [20.0] });
         assert_eq!(
             device.pipe.progress.load(Ordering::Acquire),
             if cancelled { 0 } else { 2 }
@@ -1708,7 +1722,7 @@ fn realtime_handoff_probe_separate_clear_and_start_can_freeze_a_revoked_boundary
         SourceLedger::with_checkpoint(Arc::clone(&reader.progress), Arc::clone(&checkpoint));
     let mut device = TapeDevice::new(reader, checkpoint, 1);
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[10, 20]), &device.pipe.gate, || {}),
+        ledger.try_enqueue(source_pcm(&[10.0, 20.0]), &device.pipe.gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     let (view, mut source) = ledger.preparation(&device.pipe.gate).unwrap();
@@ -1723,7 +1737,7 @@ fn realtime_handoff_probe_separate_clear_and_start_can_freeze_a_revoked_boundary
     );
     let gate = Arc::clone(&device.pipe.gate);
     let plans = super::feedback::PlanMailbox::default();
-    let mut output = [-1];
+    let mut output = [-1.0];
     // Diagnostic, not compatibility GREEN: source clear has committed, but the
     // separate start reset has not. A callback can freeze the revoked boundary.
     assert_eq!(
@@ -1736,7 +1750,7 @@ fn realtime_handoff_probe_separate_clear_and_start_can_freeze_a_revoked_boundary
         }),
         Ok(RendererOperationOutcome::Applied)
     );
-    assert_eq!(output, [0]);
+    assert_eq!(output, [0.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 0);
     assert_eq!(
         start.arm(200),
@@ -1764,7 +1778,7 @@ fn realtime_handoff_probe_gate_start_clear_and_rearm_share_pcm_revocation() {
         let start = GateStartAuthority::new(Arc::clone(&gate));
         let plans = super::feedback::PlanMailbox::default();
         assert!(matches!(
-            ledger.try_enqueue(source_pcm(&[10, 20]), &gate, || {}),
+            ledger.try_enqueue(source_pcm(&[10.0, 20.0]), &gate, || {}),
             Ok(EnqueueOutcome::Accepted { .. })
         ));
         let (view, mut source) = ledger.preparation(&gate).unwrap();
@@ -1772,13 +1786,13 @@ fn realtime_handoff_probe_gate_start_clear_and_rearm_share_pcm_revocation() {
             .publish(prepare_tape(&mut source, view.epoch(), 0, 2))
             .is_ok());
         assert_eq!(start.arm(100), Ok(ScheduledArmOutcome::Armed));
-        let mut output = [-1];
+        let mut output = [-1.0];
         if boundary_won {
             assert_eq!(
                 device.render_scheduled(&mut output, Some(100), true, &plans, &start),
                 Some(0)
             );
-            assert_eq!(output, [10]);
+            assert_eq!(output, [10.0]);
         }
         assert_eq!(
             ledger.try_clear_with(&gate, || {
@@ -1788,7 +1802,7 @@ fn realtime_handoff_probe_gate_start_clear_and_rearm_share_pcm_revocation() {
                     device.render_scheduled(&mut output, Some(100), true, &plans, &start),
                     Some(1)
                 );
-                assert_eq!(output, [0]);
+                assert_eq!(output, [0.0]);
             }),
             Ok(RendererOperationOutcome::Applied)
         );
@@ -1808,7 +1822,7 @@ fn realtime_handoff_probe_gate_start_clear_and_rearm_share_pcm_revocation() {
         );
         assert_eq!(start.arm(200), Ok(expected));
         assert!(matches!(
-            ledger.try_enqueue(source_pcm(&[30, 40]), &gate, || {}),
+            ledger.try_enqueue(source_pcm(&[30.0, 40.0]), &gate, || {}),
             Ok(EnqueueOutcome::Accepted { .. })
         ));
         let (view, mut source) = ledger.preparation(&gate).unwrap();
@@ -1820,19 +1834,19 @@ fn realtime_handoff_probe_gate_start_clear_and_rearm_share_pcm_revocation() {
             device.render_scheduled(&mut output, Some(100), true, &plans, &start),
             if boundary_won { Some(0) } else { None }
         );
-        assert_eq!(output, if boundary_won { [30] } else { [0] });
+        assert_eq!(output, if boundary_won { [30.0] } else { [0.0] });
         if !boundary_won {
             assert_eq!(
                 device.render_scheduled(&mut output, Some(200), true, &plans, &start),
                 Some(0)
             );
-            assert_eq!(output, [30]);
+            assert_eq!(output, [30.0]);
         }
         assert_eq!(
             device.render_scheduled(&mut output, None, false, &plans, &start),
             Some(0)
         );
-        assert_eq!(output, [40]);
+        assert_eq!(output, [40.0]);
         assert_eq!(device.pipe.progress.load(Ordering::Acquire), base + 2);
         assert_eq!(start.cancel(), Err(if boundary_won { 100 } else { 200 }));
     }
@@ -1862,7 +1876,7 @@ fn realtime_handoff_probe_gate_start_real_finalizer_joins_before_pre_start_ack()
         let (published_tx, published_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
         let (dropped_tx, dropped_rx) = mpsc::channel();
-        let mut source = Preparation::new(vec![(1, source_pcm(&[10, 20, 30]))]);
+        let mut source = Preparation::new(vec![(1, source_pcm(&[10.0, 20.0, 30.0]))]);
         let mut private = source.fork_actual();
         let preparation = thread::spawn(move || {
             let mut tape = prepare_tape(&mut private, 0, 0, 3);
@@ -1879,17 +1893,17 @@ fn realtime_handoff_probe_gate_start_real_finalizer_joins_before_pre_start_ack()
         let reader = thread::spawn(move || {
             let plans = super::feedback::PlanMailbox::default();
             if boundary_won {
-                let mut first = [-1];
+                let mut first = [-1.0];
                 assert_eq!(
                     device.render_scheduled(&mut first, Some(100), true, &plans, &*reader_start),
                     Some(0)
                 );
-                assert_eq!(first, [10]);
+                assert_eq!(first, [10.0]);
             }
             device.pipe.gate.begin_callback();
             entered_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
-            let mut output = [-1];
+            let mut output = [-1.0];
             let result = device.render_scheduled_active(
                 &mut output,
                 Some(100),
@@ -1951,9 +1965,9 @@ fn realtime_handoff_probe_gate_start_real_finalizer_joins_before_pre_start_ack()
         assert_eq!(
             observed_rx.recv().unwrap(),
             if boundary_won {
-                ([20], Some(0))
+                ([20.0], Some(0))
             } else {
-                ([0], None)
+                ([0.0], None)
             }
         );
         assert_eq!(
@@ -1996,7 +2010,7 @@ fn realtime_handoff_probe_tape_actual_feedback_survives_paused_worker_and_full_c
     let plans = Arc::new(PlanMailbox::default());
     let (mut producer, reader) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(reader, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source = Preparation::new(vec![(1, source_pcm(&[1, 2, 3, 4, 5, 6]))]);
+    let mut source = Preparation::new(vec![(1, source_pcm(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))]);
     assert!(producer.publish(prepare_tape(&mut source, 0, 0, 6)).is_ok());
     let (mut observation_tx, mut observation_rx) = rtrb::RingBuffer::new(2);
     let worker_plans = Arc::clone(&plans);
@@ -2021,7 +2035,7 @@ fn realtime_handoff_probe_tape_actual_feedback_survives_paused_worker_and_full_c
         }
         seen
     });
-    let mut output = [-1];
+    let mut output = [-1.0];
     // Worker is parked. Initial cursor is carried by the accepted descriptor;
     // observations beyond the two slots are dropped without interrupting PCM.
     for (sample, published) in [(1, true), (2, true), (3, false), (4, false)] {
@@ -2034,7 +2048,7 @@ fn realtime_handoff_probe_tape_actual_feedback_survives_paused_worker_and_full_c
             ),
             (0, published)
         );
-        assert_eq!(output, [sample as i32]);
+        assert_eq!(output, [sample as f32]);
     }
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 4);
     resume_tx.send(()).unwrap();
@@ -2043,7 +2057,7 @@ fn realtime_handoff_probe_tape_actual_feedback_survives_paused_worker_and_full_c
         device.render_feedback(&mut output, None, &plans, &mut observation_tx),
         (0, true)
     );
-    assert_eq!(output, [5]);
+    assert_eq!(output, [5.0]);
     resume_tx.send(()).unwrap();
     done_rx.recv().unwrap();
     assert_eq!(
@@ -2072,7 +2086,7 @@ fn realtime_handoff_probe_tape_feedback_origin_tracks_initial_clear_and_reanchor
     let gate = Arc::clone(&device.pipe.gate);
     let plans = PlanMailbox::default();
     let (mut tx, mut rx) = rtrb::RingBuffer::new(1);
-    let mut initial = source_pcm(&[10, 20]);
+    let mut initial = source_pcm(&[10.0, 20.0]);
     initial.timestamp = 10_000;
     assert!(matches!(
         ledger.try_enqueue(initial, &gate, || {}),
@@ -2082,12 +2096,12 @@ fn realtime_handoff_probe_tape_feedback_origin_tracks_initial_clear_and_reanchor
     assert!(producer
         .publish(prepare_tape(&mut source, view.epoch(), 0, 2))
         .is_ok());
-    let mut output = [-1];
+    let mut output = [-1.0];
     assert_eq!(
         device.render_feedback(&mut output, None, &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(output, [10]);
+    assert_eq!(output, [10.0]);
     let observation = rx.pop().unwrap();
     assert_eq!(
         (observation.timeline, observation.source_cursor_us),
@@ -2104,7 +2118,7 @@ fn realtime_handoff_probe_tape_feedback_origin_tracks_initial_clear_and_reanchor
     );
     assert_eq!(
         output,
-        [20],
+        [20.0],
         "reanchor resumes the current at its actual source timestamp"
     );
     let observation = rx.pop().unwrap();
@@ -2117,7 +2131,7 @@ fn realtime_handoff_probe_tape_feedback_origin_tracks_initial_clear_and_reanchor
         ledger.try_clear(&gate),
         Ok(RendererOperationOutcome::Applied)
     );
-    let mut fresh = source_pcm(&[30, 40]);
+    let mut fresh = source_pcm(&[30.0, 40.0]);
     fresh.timestamp = 30_000;
     assert!(matches!(
         ledger.try_enqueue(fresh, &gate, || {}),
@@ -2131,7 +2145,7 @@ fn realtime_handoff_probe_tape_feedback_origin_tracks_initial_clear_and_reanchor
         device.render_feedback(&mut output, None, &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(output, [30]);
+    assert_eq!(output, [30.0]);
     let observation = rx.pop().unwrap();
     assert_eq!(
         (observation.timeline, observation.source_cursor_us),
@@ -2146,8 +2160,13 @@ fn realtime_handoff_probe_tape_feedback_reports_plan_actually_applied_in_same_ca
     use std::time::{Duration, Instant};
     let (mut producer, reader) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(reader, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source =
-        Preparation::with_window_frames(vec![(1, source_pcm(&(1..=510).collect::<Vec<_>>()))], 512);
+    let mut source = Preparation::with_window_frames(
+        vec![(
+            1,
+            source_pcm(&(1..=510).map(|s| s as f32).collect::<Vec<_>>()),
+        )],
+        512,
+    );
     assert!(producer
         .publish(prepare_tape(&mut source, 0, 0, 510))
         .is_ok());
@@ -2159,24 +2178,24 @@ fn realtime_handoff_probe_tape_feedback_reports_plan_actually_applied_in_same_ca
     assert_eq!(insert_plan.insert_every_n_frames, 500);
     let origin = Instant::now();
     plans.publish(0, Some(drop_plan));
-    let mut prefix = [0; 499];
+    let mut prefix = [0.0; 499];
     assert_eq!(
         device.render_feedback(&mut prefix, Some(origin), &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 1));
+    assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 1.0));
     let observation = rx.pop().unwrap();
     assert_eq!(observation.source_cursor_us, 0);
     assert_eq!(observation.presentation, Some(origin));
     assert_eq!(observation.actual_schedule, drop_plan);
     plans.publish(0, Some(insert_plan));
-    let mut output = [0];
+    let mut output = [0.0];
     // Fallback does not apply the newly published plan or advance correction.
     assert_eq!(
         device.render_feedback(&mut output, None, &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(output, [500]);
+    assert_eq!(output, [500.0]);
     let observation = rx.pop().unwrap();
     assert_eq!(observation.source_cursor_us, 499_000);
     assert_eq!(observation.presentation, None);
@@ -2186,7 +2205,7 @@ fn realtime_handoff_probe_tape_feedback_reports_plan_actually_applied_in_same_ca
         device.render_feedback(&mut output, presentation, &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(output, [501]);
+    assert_eq!(output, [501.0]);
     let observation = rx.pop().unwrap();
     assert_eq!(observation.source_cursor_us, 500_000);
     assert_eq!(observation.presentation, presentation);
@@ -2196,7 +2215,7 @@ fn realtime_handoff_probe_tape_feedback_reports_plan_actually_applied_in_same_ca
         device.render_feedback(&mut output, None, &plans, &mut tx),
         (0, true)
     );
-    assert_eq!(output, [502]);
+    assert_eq!(output, [502.0]);
     let observation = rx.pop().unwrap();
     assert_eq!(observation.source_cursor_us, 501_000);
     assert_eq!(observation.actual_schedule, CorrectionSchedule::default());
@@ -2212,18 +2231,23 @@ fn realtime_handoff_probe_tape_old_plan_expires_while_publication_is_paused() {
     plans.publish(0, Some(drop_plan), ModelValidity::Sampled(9_002_000));
     let (mut producer, pipe) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source =
-        Preparation::with_window_frames(vec![(1, source_pcm(&(1..=510).collect::<Vec<_>>()))], 512);
+    let mut source = Preparation::with_window_frames(
+        vec![(
+            1,
+            source_pcm(&(1..=510).map(|s| s as f32).collect::<Vec<_>>()),
+        )],
+        512,
+    );
     assert!(producer
         .publish(prepare_tape(&mut source, 0, 0, 510))
         .is_ok());
     let mut cache = ValidatedPlanReader::default();
-    let mut prefix = [0; 499];
+    let mut prefix = [0.0; 499];
     assert_eq!(
         device.render_validated_plan(&mut prefix, true, 14_002_000, &plans, &mut cache),
         0
     );
-    assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 1));
+    assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 1.0));
     assert_eq!(device.drop_counter, 1);
     let (opened_tx, opened_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
@@ -2241,13 +2265,13 @@ fn realtime_handoff_probe_tape_old_plan_expires_while_publication_is_paused() {
         )
     });
     opened_rx.recv().unwrap();
-    let mut output = [0];
+    let mut output = [0.0];
     let missing = device.render_validated_plan(&mut output, true, 14_002_001, &plans, &mut cache);
     // Release/join before assertions so an assertion failure cannot strand it.
     resume_tx.send(()).unwrap();
     worker.join().unwrap();
     assert_eq!(missing, 0);
-    assert_eq!(output, [500], "expired drop must not discard sample 500");
+    assert_eq!(output, [500.0], "expired drop must not discard sample 500");
     assert_eq!(device.schedule, CorrectionSchedule::default());
     plans.publish_acknowledged(
         0,
@@ -2259,14 +2283,14 @@ fn realtime_handoff_probe_tape_old_plan_expires_while_publication_is_paused() {
         device.render_validated_plan(&mut output, true, 14_002_001, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [501]);
+    assert_eq!(output, [501.0]);
     assert_eq!(device.schedule, insert_plan);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 501);
     assert_eq!(
         device.render_validated_plan(&mut output, false, 14_002_000, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [502]);
+    assert_eq!(output, [502.0]);
     assert_eq!(
         device.schedule,
         CorrectionSchedule::default(),
@@ -2276,7 +2300,7 @@ fn realtime_handoff_probe_tape_old_plan_expires_while_publication_is_paused() {
         device.render_validated_plan(&mut output, true, 14_002_001, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [503]);
+    assert_eq!(output, [503.0]);
     assert_eq!(
         device.schedule,
         CorrectionSchedule::default(),
@@ -2292,7 +2316,7 @@ fn realtime_handoff_probe_tape_old_plan_expires_while_publication_is_paused() {
         device.render_validated_plan(&mut output, true, 14_002_001, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [504]);
+    assert_eq!(output, [504.0]);
     assert_eq!(
         device.schedule, insert_plan,
         "a new complete publication can restore correction"
@@ -2308,14 +2332,14 @@ fn realtime_handoff_probe_tape_fallback_cached_default_cannot_hide_actual_plan_r
     plans.publish(0, Some(drop_plan), ModelValidity::Sampled(0));
     let (mut producer, pipe) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(pipe, Arc::new(PublishedCheckpoint::new(1)), 1);
-    let mut source = Preparation::new(vec![(1, source_pcm(&[1, 2, 3, 4]))]);
+    let mut source = Preparation::new(vec![(1, source_pcm(&[1.0, 2.0, 3.0, 4.0]))]);
     assert!(producer.publish(prepare_tape(&mut source, 0, 0, 4)).is_ok());
-    let mut output = [0];
+    let mut output = [0.0];
     assert_eq!(
         device.render_validated_plan(&mut output, true, 0, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [1]);
+    assert_eq!(output, [1.0]);
     plans.publish(
         0,
         Some(CorrectionSchedule::default()),
@@ -2325,13 +2349,13 @@ fn realtime_handoff_probe_tape_fallback_cached_default_cannot_hide_actual_plan_r
         device.render_validated_plan(&mut output, false, 1, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [2]);
+    assert_eq!(output, [2.0]);
     assert_eq!(device.schedule, drop_plan);
     assert_eq!(
         device.render_validated_plan(&mut output, false, 5_000_001, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [3]);
+    assert_eq!(output, [3.0]);
     assert_eq!(device.schedule, CorrectionSchedule::default());
     assert_eq!(
         cache.reset_epoch(),
@@ -2343,7 +2367,7 @@ fn realtime_handoff_probe_tape_fallback_cached_default_cannot_hide_actual_plan_r
         device.render_validated_plan(&mut output, true, 5_000_001, &plans, &mut cache),
         0
     );
-    assert_eq!(output, [4]);
+    assert_eq!(output, [4.0]);
     assert_eq!(device.schedule, CorrectionSchedule::default());
 }
 
@@ -2422,12 +2446,12 @@ fn realtime_handoff_probe_tape_validated_feedback_retries_reset_after_full_chann
     let (mut producer, pipe_reader) = pipe_for::<Tape>(1);
     let mut device = TapeDevice::new(pipe_reader, Arc::new(PublishedCheckpoint::new(1)), 1);
     device.feedback_serial = 101;
-    let mut source = Preparation::new(vec![(1, source_pcm(&[1, 2, 3, 4, 5]))]);
+    let mut source = Preparation::new(vec![(1, source_pcm(&[1.0, 2.0, 3.0, 4.0, 5.0]))]);
     assert!(producer.publish(prepare_tape(&mut source, 0, 0, 5)).is_ok());
     let mut reader = ValidatedPlanReader::default();
     let drop_plan = CorrectionPlanner::new().plan(10_000, 1_000, false);
     plans.publish(0, Some(drop_plan), ModelValidity::Sampled(0));
-    let mut output = [-1];
+    let mut output = [-1.0];
     for sample in 1..=2 {
         assert_eq!(
             device.render_validated_feedback(
@@ -2441,7 +2465,7 @@ fn realtime_handoff_probe_tape_validated_feedback_retries_reset_after_full_chann
             ),
             (0, true)
         );
-        assert_eq!(output, [sample as i32]);
+        assert_eq!(output, [sample as f32]);
     }
     assert_eq!(device.schedule, drop_plan);
     // Expiry occurs while the worker is parked and both slots contain epoch 0.
@@ -2457,7 +2481,7 @@ fn realtime_handoff_probe_tape_validated_feedback_retries_reset_after_full_chann
         ),
         (0, false)
     );
-    assert_eq!(output, [3]);
+    assert_eq!(output, [3.0]);
     assert_eq!(reader.reset_epoch(), 1);
     assert_eq!(device.schedule, CorrectionSchedule::default());
     resume_tx.send(()).unwrap();
@@ -2476,7 +2500,7 @@ fn realtime_handoff_probe_tape_validated_feedback_retries_reset_after_full_chann
         ),
         (0, true)
     );
-    assert_eq!(output, [4]);
+    assert_eq!(output, [4.0]);
     assert_eq!(device.schedule, CorrectionSchedule::default());
     resume_tx.send(()).unwrap();
     done_rx.recv().unwrap();
@@ -2498,7 +2522,7 @@ fn realtime_handoff_probe_tape_validated_feedback_retries_reset_after_full_chann
         device.render_validated_plan(&mut output, true, 5_000_001, &plans, &mut reader),
         0
     );
-    assert_eq!(output, [5]);
+    assert_eq!(output, [5.0]);
     assert_eq!(device.pipe.progress.load(Ordering::Acquire), 5);
 }
 
@@ -2561,9 +2585,9 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             source_base: 0,
         };
         for (timestamp, pcm) in [
-            (0, [1, 2, 3, 4]),
-            (10_000, [10, 11, 12, 13]),
-            (20_000, [20, 21, 22, 23]),
+            (0, [1.0, 2.0, 3.0, 4.0]),
+            (10_000, [10.0, 11.0, 12.0, 13.0]),
+            (20_000, [20.0, 21.0, 22.0, 23.0]),
         ] {
             let mut source = source_pcm(&pcm);
             source.timestamp = timestamp;
@@ -2576,7 +2600,7 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 16),
             Ok(true)
         );
-        let mut sample = [0];
+        let mut sample = [0.0];
         assert_eq!(
             device.render_validated_feedback(
                 &mut sample,
@@ -2589,7 +2613,7 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             ),
             (0, true)
         );
-        assert_eq!(sample, [1]);
+        assert_eq!(sample, [1.0]);
         // The worker does not receive this earlier sample, but the device floor
         // must survive and accompany its next measurement.
         let _ = rx.pop().unwrap();
@@ -2605,7 +2629,7 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             ),
             (0, true)
         );
-        assert_eq!(sample, [2]);
+        assert_eq!(sample, [2.0]);
         let request = feedback
             .process(&sync, rx.pop().unwrap(), 2_000, 0, &plans)
             .expect("real callback observation must reach non-RT reanchor control");
@@ -2635,12 +2659,12 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
                 let target = compute_target();
                 assert_eq!(target, Some(10_000));
                 // A callback advances after reconciliation, before the control CAS.
-                let mut advanced = [0];
+                let mut advanced = [0.0];
                 assert_eq!(
                     device.render(&mut advanced, false, CorrectionSchedule::default()),
                     0
                 );
-                assert_eq!(advanced, [3]);
+                assert_eq!(advanced, [3.0]);
                 target
             }),
             Err(())
@@ -2669,7 +2693,7 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             producer.pump_from_ledger(&mut ledger, &device.pipe.gate, 16),
             Ok(true)
         );
-        let mut tail = [0; 4];
+        let mut tail = [0.0; 4];
         let resumed_capture =
             capture + Duration::from_micros((17_000 + preparation_delay_us) as u64);
         assert_eq!(
@@ -2704,7 +2728,7 @@ fn realtime_handoff_probe_tape_delayed_reanchor_needs_time_not_consumption_delta
             preparation_delay_us >= 500_000,
             "post-commit preparation delay remains a real error, not hidden by consumption"
         );
-        assert_eq!(tail, [20, 21, 22, 23]);
+        assert_eq!(tail, [20.0, 21.0, 22.0, 23.0]);
         ledger.try_reconcile(&device.pipe.gate).unwrap();
         assert_eq!(ledger.owner.consumed_frames(ledger.scope), Ok(7));
         assert_eq!(
@@ -2739,7 +2763,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         source_base: 0,
     };
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[1, 2, 3, 4, 5]), &gate, || {}),
+        ledger.try_enqueue(source_pcm(&[1.0, 2.0, 3.0, 4.0, 5.0]), &gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     assert_eq!(producer.pump_from_ledger(&mut ledger, &gate, 16), Ok(true));
@@ -2747,7 +2771,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
     let mut cache = ValidatedPlanReader::default();
     let (mut tx, mut rx) = rtrb::RingBuffer::new(1);
     let capture = Instant::now();
-    let mut output = [-1];
+    let mut output = [-1.0];
     assert_eq!(
         device.render_validated_feedback(
             &mut output,
@@ -2760,7 +2784,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         ),
         (0, true)
     );
-    assert_eq!(output, [1]);
+    assert_eq!(output, [1.0]);
     assert_eq!(
         device.render_validated_feedback(
             &mut output,
@@ -2773,7 +2797,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         ),
         (0, false)
     );
-    assert_eq!(output, [2]);
+    assert_eq!(output, [2.0]);
     assert_eq!(
         rx.pop().unwrap().latency_floor,
         Some(Duration::from_millis(10))
@@ -2792,7 +2816,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         ),
         (0, true)
     );
-    assert_eq!(output, [3]);
+    assert_eq!(output, [3.0]);
     let fallback = rx.pop().unwrap();
     assert!(fallback.input.presentation.is_none());
     assert_eq!(fallback.latency_floor, Some(Duration::from_millis(2)));
@@ -2810,7 +2834,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         ),
         (0, true)
     );
-    assert_eq!(output, [4]);
+    assert_eq!(output, [4.0]);
     assert_eq!(
         rx.pop().unwrap().latency_floor,
         Some(Duration::from_millis(2))
@@ -2820,7 +2844,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         Ok(RendererOperationOutcome::Applied)
     );
     assert!(matches!(
-        ledger.try_enqueue(source_pcm(&[9]), &gate, || {}),
+        ledger.try_enqueue(source_pcm(&[9.0]), &gate, || {}),
         Ok(EnqueueOutcome::Accepted { .. })
     ));
     assert_eq!(producer.pump_from_ledger(&mut ledger, &gate, 16), Ok(true));
@@ -2836,7 +2860,7 @@ fn realtime_handoff_probe_tape_latency_floor_survives_full_feedback_and_reanchor
         ),
         (0, true)
     );
-    assert_eq!(output, [9]);
+    assert_eq!(output, [9.0]);
     assert_eq!(rx.pop().unwrap().latency_floor, None);
 }
 
@@ -2893,7 +2917,7 @@ fn realtime_handoff_probe_tape_feedback_compares_production_after_started_offset
         let (mut tx, mut rx) = rtrb::RingBuffer::new(1);
         let mut timeline = 0;
         let mut source_frame = 0i64;
-        let mut last_sample = 0;
+        let mut last_sample = 0.0;
         let mut missing_total = 0;
         let mut reanchors = 0;
         let mut final_error = None;
@@ -2922,8 +2946,8 @@ fn realtime_handoff_probe_tape_feedback_compares_production_after_started_offset
                 {
                     break;
                 }
-                let samples: Vec<i32> = (source_frame + 1..=source_frame + 16)
-                    .map(|x| x as i32)
+                let samples: Vec<f32> = (source_frame + 1..=source_frame + 16)
+                    .map(|x| x as f32)
                     .collect();
                 let mut buffer = source_pcm(&samples);
                 buffer.timestamp = source_frame * 1000;
@@ -2955,7 +2979,7 @@ fn realtime_handoff_probe_tape_feedback_compares_production_after_started_offset
                 continue;
             }
             let captured = origin + Duration::from_micros(now as u64);
-            let mut output = [0; 10];
+            let mut output = [0.0; 10];
             let (missing, published) = device.render_validated_feedback(
                 &mut output,
                 captured,
@@ -2968,16 +2992,17 @@ fn realtime_handoff_probe_tape_feedback_compares_production_after_started_offset
             missing_total += missing;
             let (baseline_pcm, baseline_diagnostics) = baseline.streaming_render(now as u64);
             if tick < 200 {
-                assert_eq!(
-                    output.as_slice(),
-                    baseline_pcm.as_slice(),
+                assert!(
+                    output
+                        .into_iter()
+                        .eq(baseline_pcm.iter().map(|&id| id as f32)),
                     "both paths start normally before the offset"
                 );
             } else {
                 differing_samples += output
                     .iter()
                     .zip(&baseline_pcm)
-                    .filter(|(a, b)| a != b)
+                    .filter(|(a, b)| **a != **b as f32)
                     .count();
                 if baseline_diagnostics
                     .raw_error_us
@@ -2992,7 +3017,7 @@ fn realtime_handoff_probe_tape_feedback_compares_production_after_started_offset
                 baseline_last_sample = sample;
             }
             baseline_final = Some(baseline_diagnostics);
-            for sample in output.into_iter().filter(|x| *x != 0) {
+            for sample in output.into_iter().filter(|x| *x != 0.0) {
                 assert!(
                     sample >= last_sample,
                     "no replay of earlier source positions"

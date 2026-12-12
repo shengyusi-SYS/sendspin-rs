@@ -31,10 +31,10 @@ struct JoiningReader {
     owner: RendererOwner,
     scope: PlayerScope,
     resume: mpsc::Sender<()>,
-    reader: Option<thread::JoinHandle<(DeviceSide<Span>, [i32; 3])>>,
+    reader: Option<thread::JoinHandle<(DeviceSide<Span>, [f32; 3])>>,
     stop_preparation: mpsc::Sender<()>,
     preparation: Option<thread::JoinHandle<PrepareSide<Span>>>,
-    observed: mpsc::Sender<(TerminalState, [i32; 3])>,
+    observed: mpsc::Sender<(TerminalState, [f32; 3])>,
 }
 
 impl Drop for JoiningReader {
@@ -64,9 +64,9 @@ fn realtime_handoff_probe_terminal_join_precedes_final_source_count_and_ack() {
     let (stop_tx, stop_rx) = mpsc::channel();
     let (dropped_tx, dropped_rx) = mpsc::channel();
     let preparation = thread::spawn(move || {
-        let mut second = source_pcm(&[30, 40]);
+        let mut second = source_pcm(&[30.0, 40.0]);
         second.timestamp = 2_000;
-        let mut cursor = Preparation::new(vec![(1, source_pcm(&[10, 20])), (2, second)]);
+        let mut cursor = Preparation::new(vec![(1, source_pcm(&[10.0, 20.0])), (2, second)]);
         let mut span = cursor.prepare(0, &[1, 0, 2, 1]);
         span.lifetime = Some(DropWitness(dropped_tx));
         assert!(prepare.publish(span).is_ok());
@@ -82,7 +82,7 @@ fn realtime_handoff_probe_terminal_join_precedes_final_source_count_and_ack() {
         device.gate.begin_callback();
         ready_tx.send(()).unwrap();
         resume_rx.recv().unwrap();
-        let mut output = [0; 3];
+        let mut output = [0.0; 3];
         assert_eq!(device.render_span_active(&mut output, 1), 0);
         device.gate.end_callback();
         (device, output)
@@ -107,7 +107,7 @@ fn realtime_handoff_probe_terminal_join_precedes_final_source_count_and_ack() {
     let outcome = owner.teardown(scope);
     let (during_drop, output) = observed_rx.recv().unwrap();
     assert!(matches!(during_drop, TerminalState::Finalizing { .. }));
-    assert_eq!(output, [10, 10, 30]);
+    assert_eq!(output, [10.0, 10.0, 30.0]);
     let TerminalOutcome::Won(finalization) = outcome else {
         panic!("first finalizer wins")
     };

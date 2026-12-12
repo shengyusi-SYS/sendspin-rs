@@ -280,8 +280,8 @@ impl SourceLedger {
 fn realtime_handoff_probe_admission_clear_preserves_consumption_and_reopens_empty_queue() {
     let (mut prepare, mut device) = pipe(3);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
-    let first = source_pcm(&[1, 2, 3, 4]);
-    let mut pending = source_pcm(&[11, 12, 13, 14]);
+    let first = source_pcm(&[1.0, 2.0, 3.0, 4.0]);
+    let mut pending = source_pcm(&[11.0, 12.0, 13.0, 14.0]);
     pending.timestamp = 4_000;
     assert!(prepare
         .publish(PreparedSource::prepare(&first, 1, 0, &[1; 4]))
@@ -292,9 +292,9 @@ fn realtime_handoff_probe_admission_clear_preserves_consumption_and_reopens_empt
     ledger.enqueue(first);
     ledger.enqueue(pending);
     device.gate.begin_callback();
-    let mut prefix = [0];
+    let mut prefix = [0.0];
     assert_eq!(device.render_active(&mut prefix), 0);
-    assert_eq!(prefix, [1]);
+    assert_eq!(prefix, [1.0]);
     assert_eq!(ledger.try_clear(&device.gate), Err(()));
     device.gate.end_callback();
     assert_eq!(
@@ -311,7 +311,7 @@ fn realtime_handoff_probe_admission_clear_preserves_consumption_and_reopens_empt
     );
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 1);
     // Clear need not wait for another device read to expose its empty queue.
-    let replacement = source_pcm(&[30, 31]);
+    let replacement = source_pcm(&[30.0, 31.0]);
     let prepared = PreparedSource::prepare(&replacement, 3, device.gate.view().epoch(), &[1; 2]);
     assert_eq!(
         ledger.try_enqueue(replacement, &device.gate, || {}).ok(),
@@ -321,9 +321,9 @@ fn realtime_handoff_probe_admission_clear_preserves_consumption_and_reopens_empt
         })
     );
     assert!(prepare.publish(prepared).is_ok());
-    let mut output = [0; 3];
+    let mut output = [0.0; 3];
     assert_eq!(device.render(&mut output), 1);
-    assert_eq!(output, [30, 31, 0]);
+    assert_eq!(output, [30.0, 31.0, 0.0]);
     ledger.reconcile();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 3);
     assert_eq!(
@@ -341,11 +341,16 @@ fn realtime_handoff_probe_admission_clear_preserves_consumption_and_reopens_empt
 fn realtime_handoff_probe_admission_append_keeps_unclaimed_prepared_prefix() {
     let (mut prepare, mut device) = pipe(1);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
-    ledger.enqueue(source_pcm(&[1, 2]));
+    ledger.enqueue(source_pcm(&[1.0, 2.0]));
     assert!(prepare
-        .publish(PreparedSource::prepare(&source_pcm(&[1, 2]), 1, 0, &[1; 2]))
+        .publish(PreparedSource::prepare(
+            &source_pcm(&[1.0, 2.0]),
+            1,
+            0,
+            &[1; 2]
+        ))
         .is_ok());
-    let mut suffix = source_pcm(&[3, 4]);
+    let mut suffix = source_pcm(&[3.0, 4.0]);
     suffix.timestamp = 2_000;
     assert_eq!(
         ledger.try_enqueue(suffix, &device.gate, || {}).ok(),
@@ -354,9 +359,9 @@ fn realtime_handoff_probe_admission_append_keeps_unclaimed_prepared_prefix() {
             queued_buffers: 2,
         })
     );
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(device.render(&mut output), 0);
-    assert_eq!(output, [1, 2]);
+    assert_eq!(output, [1.0, 2.0]);
     assert_eq!(prepare.reclaim(), 1);
     ledger.reconcile();
     assert_eq!(
@@ -373,24 +378,24 @@ fn realtime_handoff_probe_admission_append_keeps_unclaimed_prepared_prefix() {
 fn realtime_handoff_probe_admission_retries_obsolete_full_after_partial_callback() {
     let (mut prepare, mut device) = pipe(1);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
-    ledger.enqueue(source_pcm(&[10; 16]));
-    let mut pending = source_pcm(&[20; 16]);
+    ledger.enqueue(source_pcm(&[10.0; 16]));
+    let mut pending = source_pcm(&[20.0; 16]);
     pending.timestamp = 16_000;
     ledger.enqueue(pending);
     assert!(prepare
         .publish(PreparedSource::prepare(
-            &source_pcm(&[10; 16]),
+            &source_pcm(&[10.0; 16]),
             1,
             0,
             &[1; 16]
         ))
         .is_ok());
-    assert_eq!(device.render(&mut [0]), 0);
-    let mut incoming = source_pcm(&[30; 8]);
+    assert_eq!(device.render(&mut [0.0]), 0);
+    let mut incoming = source_pcm(&[30.0; 8]);
     incoming.timestamp = 32_000;
     let gate = Arc::clone(&device.gate);
     let retry = ledger.try_enqueue(incoming, &gate, || {
-        assert_eq!(device.render(&mut [0; 8]), 0);
+        assert_eq!(device.render(&mut [0.0; 8]), 0);
     });
     assert!(retry.is_err(), "obsolete Full is an internal retry");
     let outcome = ledger.try_enqueue(retry.unwrap_err(), &gate, || {});
@@ -402,7 +407,7 @@ fn realtime_handoff_probe_admission_retries_obsolete_full_after_partial_callback
         }
     );
     let epoch = gate.view().epoch();
-    let mut excessive = source_pcm(&[40; 2]);
+    let mut excessive = source_pcm(&[40.0; 2]);
     excessive.timestamp = 40_000;
     assert_eq!(
         ledger
@@ -415,9 +420,9 @@ fn realtime_handoff_probe_admission_retries_obsolete_full_after_partial_callback
         }
     );
     assert_eq!(gate.view().epoch(), epoch, "Full does not revoke output");
-    let mut tail = [0; 7];
+    let mut tail = [0.0; 7];
     assert_eq!(device.render(&mut tail), 0);
-    assert_eq!(tail, [10; 7]);
+    assert_eq!(tail, [10.0; 7]);
     assert_eq!(prepare.reclaim(), 1);
 }
 
@@ -425,10 +430,10 @@ fn realtime_handoff_probe_admission_retries_obsolete_full_after_partial_callback
 fn realtime_handoff_probe_admission_waits_for_first_frame_before_overlap_commit() {
     let (mut prepare, mut device) = pipe(1);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
-    ledger.enqueue(source_pcm(&[1, 2, 3, 4]));
+    ledger.enqueue(source_pcm(&[1.0, 2.0, 3.0, 4.0]));
     assert!(prepare
         .publish(PreparedSource::prepare(
-            &source_pcm(&[1, 2, 3, 4]),
+            &source_pcm(&[1.0, 2.0, 3.0, 4.0]),
             1,
             0,
             &[1; 4]
@@ -437,13 +442,13 @@ fn realtime_handoff_probe_admission_waits_for_first_frame_before_overlap_commit(
     device.gate.begin_callback();
     assert!(device.gate.claim(0, 1));
     device.claimed = true; // Pause at the real reader's successful-claim boundary.
-    let mut replacement = source_pcm(&[20, 21, 22, 23]);
+    let mut replacement = source_pcm(&[20.0, 21.0, 22.0, 23.0]);
     replacement.timestamp = 2_000;
     let retry = ledger.try_enqueue(replacement, &device.gate, || {});
     assert!(retry.is_err());
-    let mut first = [0];
+    let mut first = [0.0];
     assert_eq!(device.render_active(&mut first), 0);
-    assert_eq!(first, [1]);
+    assert_eq!(first, [1.0]);
     device.gate.end_callback();
     assert_eq!(
         ledger
@@ -455,12 +460,12 @@ fn realtime_handoff_probe_admission_waits_for_first_frame_before_overlap_commit(
             queued_buffers: 2,
         }
     );
-    let mut tail = [0; 3];
+    let mut tail = [0.0; 3];
     assert_eq!(device.render(&mut tail), 0);
-    assert_eq!(tail, [2, 3, 4]);
+    assert_eq!(tail, [2.0, 3.0, 4.0]);
     ledger.reconcile();
     let mut remaining = Vec::new();
-    let mut sample = [0];
+    let mut sample = [0.0];
     while ledger
         .source
         .cursor
@@ -468,7 +473,7 @@ fn realtime_handoff_probe_admission_waits_for_first_frame_before_overlap_commit(
     {
         remaining.push(sample[0]);
     }
-    assert_eq!(remaining, [22, 23]);
+    assert_eq!(remaining, [22.0, 23.0]);
     assert_eq!(prepare.reclaim(), 1);
 }
 
@@ -476,12 +481,12 @@ fn realtime_handoff_probe_admission_waits_for_first_frame_before_overlap_commit(
 fn realtime_handoff_probe_admission_overlapping_next_source_outputs_only_live_suffix() {
     let (mut prepare, mut device) = pipe(2);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
-    let first = source_pcm(&[1, 2, 3, 4]);
+    let first = source_pcm(&[1.0, 2.0, 3.0, 4.0]);
     let first_prepared = PreparedSource::prepare(&first, 1, 0, &[1; 4]);
     ledger.enqueue(first);
     assert!(prepare.publish(first_prepared).is_ok());
-    assert_eq!(device.render(&mut [0]), 0);
-    let mut next = source_pcm(&[20, 21, 22, 23]);
+    assert_eq!(device.render(&mut [0.0]), 0);
+    let mut next = source_pcm(&[20.0, 21.0, 22.0, 23.0]);
     next.timestamp = 2_000;
     let next_prepared =
         PreparedSource::prepare_from_cursor(&next, 2, device.gate.view().epoch(), &[1; 2], 4_000);
@@ -493,9 +498,9 @@ fn realtime_handoff_probe_admission_overlapping_next_source_outputs_only_live_su
         })
     );
     assert!(prepare.publish(next_prepared).is_ok());
-    let mut output = [0; 6];
+    let mut output = [0.0; 6];
     assert_eq!(device.render(&mut output), 1);
-    assert_eq!(output, [2, 3, 4, 22, 23, 0]);
+    assert_eq!(output, [2.0, 3.0, 4.0, 22.0, 23.0, 0.0]);
     assert_eq!(device.progress.load(Ordering::Acquire), 6);
     ledger.reconcile();
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 6);
@@ -515,7 +520,7 @@ fn realtime_handoff_probe_admission_uses_partial_source_progress_before_full_che
     let (mut prepare, mut device) = pipe(2);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
     for first in [1, 20] {
-        let samples: Vec<_> = (first..first + 16).collect();
+        let samples: Vec<_> = (first..first + 16).map(|s| s as f32).collect();
         assert_eq!(
             ledger.enqueue(source_pcm(&samples)),
             EnqueueOutcome::Accepted {
@@ -535,10 +540,10 @@ fn realtime_handoff_probe_admission_uses_partial_source_progress_before_full_che
         16
     );
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 0);
-    let mut first = [0; 8];
+    let mut first = [0.0; 8];
     assert_eq!(device.render(&mut first), 0);
-    assert_eq!(first, [20, 21, 22, 23, 24, 25, 26, 27]);
-    let mut next = source_pcm(&[100; 16]);
+    assert_eq!(first, [20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0]);
+    let mut next = source_pcm(&[100.0; 16]);
     next.timestamp = 16_000;
     assert_eq!(
         ledger.enqueue(next),
@@ -548,7 +553,7 @@ fn realtime_handoff_probe_admission_uses_partial_source_progress_before_full_che
         }
     );
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 8);
-    let mut excessive = source_pcm(&[200; 9]);
+    let mut excessive = source_pcm(&[200.0; 9]);
     excessive.timestamp = 32_000;
     assert_eq!(
         ledger.enqueue(excessive),
@@ -557,9 +562,9 @@ fn realtime_handoff_probe_admission_uses_partial_source_progress_before_full_che
             queued_buffers: 2,
         }
     );
-    let mut rest = [0; 8];
+    let mut rest = [0.0; 8];
     assert_eq!(device.render(&mut rest), 0);
-    assert_eq!(rest, [28, 29, 30, 31, 32, 33, 34, 35]);
+    assert_eq!(rest, [28.0, 29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]);
     ledger.reconcile();
     assert_eq!(
         ledger
@@ -580,15 +585,15 @@ fn realtime_handoff_probe_admission_correction_progress_releases_only_consumed_s
     let (mut prepare, mut device) = pipe(1);
     let mut ledger = SourceLedger::new(Arc::clone(&device.progress));
     assert!(matches!(
-        ledger.enqueue(source_pcm(&[10, 20, 30, 40])),
+        ledger.enqueue(source_pcm(&[10.0, 20.0, 30.0, 40.0])),
         EnqueueOutcome::Accepted { .. }
     ));
     let data = PreparedSource::prepare(&ledger.source.cursor.queue[0].buffer, 1, 0, &[1, 0, 2, 1]);
     assert!(prepare.publish(data).is_ok());
-    let mut output = [0; 2];
+    let mut output = [0.0; 2];
     assert_eq!(device.render(&mut output), 0);
     ledger.reconcile();
-    assert_eq!(output, [10, 10]);
+    assert_eq!(output, [10.0, 10.0]);
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 1);
     assert_eq!(
         ledger
@@ -600,7 +605,7 @@ fn realtime_handoff_probe_admission_correction_progress_releases_only_consumed_s
     );
     assert_eq!(device.render(&mut output), 0);
     ledger.reconcile();
-    assert_eq!(output, [30, 40]);
+    assert_eq!(output, [30.0, 40.0]);
     assert_eq!(ledger.owner.consumed_frames(ledger.scope).unwrap(), 4);
     assert_eq!(
         ledger
@@ -624,7 +629,7 @@ fn realtime_handoff_probe_admission_close_during_accounting_returns_owner_outcom
         let owner = ledger.owner.clone();
         let scope = ledger.scope;
         let id_before = ledger.next_source_id;
-        let result = ledger.try_enqueue(source_pcm(&[1]), &gate, || {
+        let result = ledger.try_enqueue(source_pcm(&[1.0]), &gate, || {
             if replace_scope {
                 owner.teardown(scope);
                 owner.mint_scope().unwrap();

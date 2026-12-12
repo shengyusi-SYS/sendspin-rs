@@ -36,23 +36,21 @@ fn split_flac(bytes: &[u8]) -> (&[u8], &[u8]) {
     bytes.split_at(pos)
 }
 
-/// Parse little-endian raw PCM at the given bit depth, scaled to full i32
-/// range exactly as the playback pipeline expects (16-bit << 16, 24-bit << 8).
-fn parse_expected(raw: &[u8], bits: u32) -> Vec<i32> {
+/// Normalize signed, little-endian reference PCM.
+fn parse_expected(raw: &[u8], bits: u32) -> Vec<f32> {
     match bits {
         16 => raw
             .chunks_exact(2)
-            .map(|c| (i16::from_le_bytes([c[0], c[1]]) as i32) << 16)
+            .map(|c| (i16::from_le_bytes([c[0], c[1]]) as f32) / 32768.0)
             .collect(),
         24 => raw
             .chunks_exact(3)
             .map(|c| {
                 // Assemble the 24-bit value in the top three bytes and use an
-                // arithmetic shift back down to sign-extend it, then widen to
-                // full scale (net effect: one shift up by 8).
+                // arithmetic shift back down to sign-extend it.
                 let unscaled =
                     ((c[0] as i32) | ((c[1] as i32) << 8) | ((c[2] as i32) << 16)) << 8 >> 8;
-                unscaled << 8
+                unscaled as f32 / 8388608.0
             })
             .collect(),
         other => panic!("unsupported fixture bit depth {other}"),

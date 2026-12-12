@@ -248,8 +248,8 @@ mod tests {
         // Both an initially Full decision and an initially fitting decision must
         // be revalidated, preserving the same input through the internal retry.
         for (initial, consumed_now, expected_tail) in [
-            (vec![1, 2, 3, 4], 2, vec![3, 4, 9, 10]),
-            (vec![1, 2], 1, vec![2, 9, 10]),
+            (vec![1.0, 2.0, 3.0, 4.0], 2, vec![3.0, 4.0, 9.0, 10.0]),
+            (vec![1.0, 2.0], 1, vec![2.0, 9.0, 10.0]),
         ] {
             let limits = RendererQueueLimits::new(4, 3, 4).unwrap();
             let owner = RendererOwner::new(limits);
@@ -276,7 +276,7 @@ mod tests {
             private.prepare_window(producer.builder_mut(), epoch, base, 1, 1_000);
             assert!(producer.publish());
             let mut reader = Reader::new(1);
-            let pending = input(initial.len() as i64 * 1_000, &[9, 10]);
+            let pending = input(initial.len() as i64 * 1_000, &[9.0, 10.0]);
             let original_samples = Arc::clone(&pending.0.samples);
             let (entered_tx, entered_rx) = mpsc::channel();
             let (proceed_tx, proceed_rx) = mpsc::channel();
@@ -291,7 +291,7 @@ mod tests {
                     canonical.try_enqueue_prepared(publication, owner, scope, pending, 2)
                 });
                 entered_rx.recv().unwrap();
-                let mut prefix = vec![0; consumed_now];
+                let mut prefix = vec![0.0; consumed_now];
                 reader.render(
                     &mut device,
                     &publication.control.begin_callback(),
@@ -326,7 +326,7 @@ mod tests {
                 .unwrap();
             private.prepare_window(producer.builder_mut(), epoch, base, 1, 1_000);
             assert!(producer.publish());
-            let mut tail = vec![0; expected_tail.len()];
+            let mut tail = vec![0.0; expected_tail.len()];
             reader.render(
                 &mut device,
                 &publication.control.begin_callback(),
@@ -341,7 +341,7 @@ mod tests {
         }
     }
 
-    fn input(timestamp: i64, samples: &[i32]) -> PendingInput {
+    fn input(timestamp: i64, samples: &[f32]) -> PendingInput {
         (
             AudioBuffer {
                 timestamp,
@@ -367,7 +367,13 @@ mod tests {
         let mut canonical = PlaybackQueue::new();
         canonical.attach_publication(publication.clone());
         let accepted = canonical
-            .try_enqueue_prepared(&publication, &owner, scope, input(0, &[1, 2, 3, 4]), 4)
+            .try_enqueue_prepared(
+                &publication,
+                &owner,
+                scope,
+                input(0, &[1.0, 2.0, 3.0, 4.0]),
+                4,
+            )
             .ok()
             .unwrap();
         assert!(matches!(
@@ -388,7 +394,7 @@ mod tests {
             assert!(producer.publish());
         }
         let mut reader = Reader::new(1);
-        let mut output = [0; 2];
+        let mut output = [0.0; 2];
         reader.render(
             &mut device,
             &publication.control.begin_callback(),
@@ -398,12 +404,12 @@ mod tests {
             false,
             Some(CorrectionSchedule::default()),
         );
-        assert_eq!(output, [1, 2]);
+        assert_eq!(output, [1.0, 2.0]);
         assert_eq!(owner.consumed_frames(scope), Ok(2));
         // Admission must see two actually consumed frames even when no worker
         // has independently refreshed the old capacity snapshot.
         let accepted = canonical
-            .try_enqueue_prepared(&publication, &owner, scope, input(4_000, &[5, 6]), 2)
+            .try_enqueue_prepared(&publication, &owner, scope, input(4_000, &[5.0, 6.0]), 2)
             .ok()
             .unwrap();
         assert!(matches!(
@@ -420,7 +426,7 @@ mod tests {
         );
         assert_eq!(owner.consumed_frames(scope), Ok(2));
         let accepted = canonical
-            .try_enqueue_prepared(&publication, &owner, scope, input(10_000, &[9, 10]), 2)
+            .try_enqueue_prepared(&publication, &owner, scope, input(10_000, &[9.0, 10.0]), 2)
             .ok()
             .unwrap();
         assert!(matches!(
@@ -446,7 +452,7 @@ mod tests {
             false,
             Some(CorrectionSchedule::default()),
         );
-        assert_eq!(output, [9, 10], "revoked old tail must not resume");
+        assert_eq!(output, [9.0, 10.0], "revoked old tail must not resume");
         assert_eq!(owner.consumed_frames(scope), Ok(4));
         drop(
             canonical
@@ -474,11 +480,11 @@ mod tests {
         let mut source = PlaybackQueue::new();
         source.attach_publication(publication.clone());
         source
-            .try_enqueue_prepared(&publication, &owner, scope, input(100_000, &[1, 2]), 2)
+            .try_enqueue_prepared(&publication, &owner, scope, input(100_000, &[1.0, 2.0]), 2)
             .ok()
             .unwrap();
         source
-            .try_enqueue_prepared(&publication, &owner, scope, input(300_000, &[3, 4]), 2)
+            .try_enqueue_prepared(&publication, &owner, scope, input(300_000, &[3.0, 4.0]), 2)
             .ok()
             .unwrap();
         let epoch = publication.control.view().epoch();
@@ -531,7 +537,7 @@ mod media_tests {
                     (
                         AudioBuffer {
                             timestamp: 0,
-                            samples: Arc::from([1, 2, 3, 4]),
+                            samples: Arc::from([1.0, 2.0, 3.0, 4.0]),
                             format: AudioFormat {
                                 codec: Codec::Pcm,
                                 sample_rate: 1_000,
@@ -555,7 +561,7 @@ mod media_tests {
             private.prepare_window(producer.builder_mut(), epoch, base, 1, 1_000);
             assert!(producer.publish());
             let mut reader = Reader::new(1);
-            let mut output = [0];
+            let mut output = [0.0];
             reader.render(
                 &mut device,
                 &publication.control.begin_callback(),
@@ -565,7 +571,7 @@ mod media_tests {
                 false,
                 None,
             );
-            assert_eq!(output, [1]);
+            assert_eq!(output, [1.0]);
             assert_eq!(owner.media_boundary_us(scope), Ok(Some(1_000)));
             canonical
                 .try_reanchor_prepared(&publication, &owner, scope, || Some(target), false)
@@ -589,7 +595,7 @@ mod media_tests {
                 false,
                 None,
             );
-            assert_eq!(output, if target == 3_000 { [4] } else { [0] });
+            assert_eq!(output, if target == 3_000 { [4.0] } else { [0.0] });
             assert_eq!(owner.media_boundary_us(scope), Ok(Some(4_000)));
             assert_eq!(
                 owner.consumed_frames(scope),

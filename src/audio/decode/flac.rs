@@ -23,9 +23,7 @@ struct StreamParams {
 /// independent, each chunk is decoded stand-alone: [`FlacDecoder::decode`]
 /// consumes every frame in the chunk and returns the interleaved samples.
 ///
-/// Decoded samples are scaled to full `i32` range (matching
-/// [`PcmDecoder`](crate::audio::decode::PcmDecoder), which widens 16-bit
-/// samples by 16 bits and 24-bit samples by 8 bits).
+/// Samples are normalized using the signed bit depth of each decoded frame.
 ///
 /// # Limitations
 ///
@@ -82,13 +80,13 @@ impl Default for FlacDecoder {
 }
 
 impl Decoder for FlacDecoder {
-    fn decode(&self, data: &[u8]) -> Result<Arc<[i32]>, Error> {
+    fn decode(&self, data: &[u8]) -> Result<Arc<[f32]>, Error> {
         if data.is_empty() {
             return Err(Error::Protocol("Empty FLAC data".to_string()));
         }
 
         let mut remaining: &[u8] = data;
-        let mut out: Vec<i32> = Vec::new();
+        let mut out: Vec<f32> = Vec::new();
 
         while !remaining.is_empty() {
             // The reader resyncs past garbage while hunting for a frame
@@ -124,12 +122,14 @@ impl Decoder for FlacDecoder {
                 }
             }
 
-            // Widen native-depth samples to the full-scale i32 the pipeline
-            // expects (matching PcmDecoder: 16-bit << 16, 24-bit << 8). The
-            // saturating/wrapping ops keep a hostile bits_per_sample from
-            // panicking; the parser already bounds it to 4..=32.
-            let shift = 32u32.saturating_sub(frame.bits_per_sample);
-            out.extend(frame.samples.iter().map(|s| s.wrapping_shl(shift)));
+            let bits = frame.bits_per_sample;
+            if !(1..=32).contains(&bits) {
+                return Err(Error::Protocol(format!(
+                    "Invalid FLAC sample depth: {bits}"
+                )));
+            }
+            let scale = (1u32 << (bits - 1)) as f32;
+            out.extend(frame.samples.iter().map(|&sample| sample as f32 / scale));
         }
 
         Ok(Arc::from(out.into_boxed_slice()))
@@ -184,7 +184,7 @@ mod tests {
 
         assert_eq!(decoded.len(), samples.len());
         for (d, s) in decoded.iter().zip(samples.iter()) {
-            assert_eq!(*d, s << 16);
+            assert_eq!(*d, *s as f32 / 32768.0);
         }
     }
 
@@ -199,7 +199,11 @@ mod tests {
         let decoded = decoder.decode(&chunk).unwrap();
 
         assert_eq!(decoded.len(), a.len() + b.len());
-        let expected: Vec<i32> = a.iter().chain(b.iter()).map(|s| s << 16).collect();
+        let expected: Vec<f32> = a
+            .iter()
+            .chain(b.iter())
+            .map(|s| *s as f32 / 32768.0)
+            .collect();
         assert_eq!(decoded.as_ref(), expected.as_slice());
     }
 
@@ -211,12 +215,12 @@ mod tests {
             let chunk = encode_frame(44100, 2, 16, &samples);
             let decoded = decoder.decode(&chunk).unwrap();
             assert_eq!(decoded.len(), samples.len());
-            assert_eq!(decoded[0], samples[0] << 16);
+            assert_eq!(decoded[0], samples[0] as f32 / 32768.0);
         }
     }
 
     #[test]
-    fn scales_24bit_to_full_i32() {
+    fn scales_24bit_to_f32() {
         // Distinctive 24-bit values, including extremes.
         let samples: Vec<i32> = vec![8_388_607, -8_388_608, 0, 1, -1, 4096, -4096, 42];
         let chunk = encode_frame(96000, 1, 24, &samples);
@@ -226,7 +230,7 @@ mod tests {
 
         assert_eq!(decoded.len(), samples.len());
         for (d, s) in decoded.iter().zip(samples.iter()) {
-            assert_eq!(*d, s << 8);
+            assert_eq!(*d, *s as f32 / 8388608.0);
         }
     }
 
@@ -278,10 +282,10 @@ mod tests {
         assert!(decoder.decode(&chunk).is_err());
     }
 
-    /// Locks the generic `32 - bits_per_sample` scaling path for a depth the
-    /// protocol doesn't use (8-bit widens by 24).
+    /// Locks the generic `bits_per_sample` scaling path for a depth the
+    /// protocol does not use (signed 8-bit samples are divided by 128).
     #[test]
-    fn scales_8bit_to_full_i32() {
+    fn scales_8bit_to_f32() {
         let samples: Vec<i32> = vec![127, -128, 0, 1, -1, 64, -64];
         let chunk = encode_frame(48000, 1, 8, &samples);
 
@@ -290,7 +294,7 @@ mod tests {
 
         assert_eq!(decoded.len(), samples.len());
         for (d, s) in decoded.iter().zip(samples.iter()) {
-            assert_eq!(*d, s << 24);
+            assert_eq!(*d, *s as f32 / 128.0);
         }
     }
 

@@ -202,8 +202,7 @@ pub(super) struct Device {
     plans: Arc<PlanMailbox>,
     plan_reader: PlanReader,
     events: Producer<Event>,
-    pcm: Vec<i32>,
-    float: Vec<f32>,
+    scratch: Vec<f32>,
     started: bool,
     presented_media: bool,
     minimum_epoch: u64,
@@ -285,7 +284,7 @@ pub(super) fn build(
         None,
         OBSERVATIONS,
         channels,
-        [samples; 2],
+        samples,
     )
     .ok_or_else(|| Error::Output("player allocation size overflow".into()))?;
     let (producer, pipe) = transport::pipe(windows, frames, channels)
@@ -316,8 +315,7 @@ pub(super) fn build(
         plans: Arc::clone(&plans),
         plan_reader: PlanReader::default(),
         events: events_tx,
-        pcm: vec![0; samples],
-        float: vec![0.0; samples],
+        scratch: vec![0.0; samples],
         started: false,
         presented_media: false,
         minimum_epoch: 0,
@@ -377,7 +375,7 @@ pub(super) fn build(
         Some(worker.producer.allocation()),
         device.events.buffer().capacity(),
         device.reader.last_capacity(),
-        [device.pcm.capacity(), device.float.capacity()],
+        device.scratch.capacity(),
     )
     .ok_or_else(|| Error::Output("player reserved allocation size overflow".into()))?;
     drop(canonical);
@@ -398,7 +396,7 @@ fn allocation_budget(
     transport: Option<transport::Allocation>,
     feedback_capacity: usize,
     last_capacity: usize,
-    scratch_capacities: [usize; 2],
+    scratch_capacity: usize,
 ) -> Option<Budget> {
     let mut budget = Budget::sources(limits, channels, canonical_capacity, private_capacity)?;
     budget.add_transport(windows, frames, channels, transport)?;
@@ -428,9 +426,8 @@ fn allocation_budget(
     budget.add_arc::<crate::audio::player_contract::MediaBoundary>()?;
     budget.add_arc::<AtomicU64>()?; // dynamic delay
     budget.add_arc::<Mutex<DiagnosticSamples>>()?;
-    budget.add_array::<i32>(last_capacity)?;
-    budget.add_array::<i32>(scratch_capacities[0])?;
-    budget.add_array::<f32>(scratch_capacities[1])?;
+    budget.add_array::<f32>(last_capacity)?;
+    budget.add_array::<f32>(scratch_capacity)?;
     Some(budget)
 }
 
@@ -665,7 +662,8 @@ impl Worker {
                         }
                     }
                     if self.publication.prepared_progress.receiver_count() != 0 {
-                        self.last_queue_depth = (queue.queued_frames(self.channels), queue.buffer_count());
+                        self.last_queue_depth =
+                            (queue.queued_frames(self.channels), queue.buffer_count());
                     }
                     let state = self.owner.start_state(self.scope).ok();
                     let boundary = match state {
@@ -741,7 +739,8 @@ impl Worker {
                     self.pending_window = true;
                 }
                 let builder = self.producer.builder_mut();
-                let prepared_tail = (builder.valid > 0).then_some((builder.epoch, self.prepared_base, now));
+                let prepared_tail =
+                    (builder.valid > 0).then_some((builder.epoch, self.prepared_base, now));
                 if !self.producer.publish() {
                     break;
                 }
@@ -793,7 +792,8 @@ impl Worker {
             media_boundary_us: self.publication.checkpoint.media_boundary_us(),
             queued_frames: self.last_queue_depth.0,
             queued_buffers: self.last_queue_depth.1,
-            peak_callback_frames: peak_callback_frames.unwrap_or(self.last_prepared_progress.peak_callback_frames),
+            peak_callback_frames: peak_callback_frames
+                .unwrap_or(self.last_prepared_progress.peak_callback_frames),
             prepared_through,
             prepared_at,
         };
@@ -802,6 +802,38 @@ impl Worker {
             sender.send_replace(progress);
         }
     }
+}
+
+fn write_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    output: &mut [T],
+    samples: &[f32],
+) -> u64 {
+    // dasp constructs I24 unchecked. +1.0 would produce 8388608, outside signed 24-bit PCM.
+    let ceiling = if T::FORMAT == cpal::SampleFormat::I24 {
+        1.0_f32.next_down()
+    } else {
+        1.0
+    };
+    let mut clipped = 0;
+    for (destination, &sample) in output.iter_mut().zip(samples) {
+        clipped += u64::from(sample.abs() > 1.0);
+        *destination = T::from_sample(if sample.is_nan() {
+            0.0
+        } else {
+            sample.clamp(-1.0, ceiling)
+        });
+    }
+    clipped
+}
+
+#[test]
+fn output_quantizes_full_scale_without_wrapping_signed_24_bit() {
+    let mut device = [I24::EQUILIBRIUM; 5];
+    assert_eq!(write_output(&mut device, &[-1.5, -1.0, 0.0, 1.0, 1.5]), 2);
+    assert_eq!(
+        device.map(I24::inner),
+        [-8_388_608, -8_388_608, 0, 8_388_607, 8_388_607]
+    );
 }
 
 impl Device {
@@ -1060,7 +1092,7 @@ impl Device {
                     &callback,
                     &self.publication.checkpoint,
                     &self.publication.consumed,
-                    &mut self.pcm[..channels],
+                    &mut self.scratch[..channels],
                     target_us,
                     &mut visible,
                 )
@@ -1085,10 +1117,10 @@ impl Device {
             // output frame, including when release and gain change coincide.
             self.gain = GainRamp::new(sample_rate, target_gain);
         }
-        for output in data.chunks_mut(self.float.len()) {
+        for output in data.chunks_mut(self.scratch.len()) {
             let length = output.len();
             let usable = length / channels * channels;
-            let float = &mut self.float[..length];
+            let float = &mut self.scratch[..length];
             if audible {
                 let silent = remaining_silence.min(usable / channels) * channels;
                 remaining_silence -= silent / channels;
@@ -1098,7 +1130,7 @@ impl Device {
                     &callback,
                     &self.publication.checkpoint,
                     &self.publication.consumed,
-                    &mut self.pcm[..usable - silent],
+                    &mut float[silent..usable],
                     measured.is_some(),
                     wanted,
                     &mut visible,
@@ -1127,12 +1159,6 @@ impl Device {
                 observation.dropped_frames = observation
                     .dropped_frames
                     .saturating_add(rendered.dropped as u64);
-                for (out, sample) in float[silent..usable]
-                    .iter_mut()
-                    .zip(&self.pcm[..usable - silent])
-                {
-                    *out = f32::from_sample(*sample);
-                }
                 float[usable..].fill(0.0);
                 self.gain.apply(float, channels, target_gain);
             } else {
@@ -1146,9 +1172,9 @@ impl Device {
                     float.fill(0.0);
                 }
             }
-            for (destination, sample) in output.iter_mut().zip(float.iter().copied()) {
-                *destination = T::from_sample(sample);
-            }
+            observation.clipped_samples = observation
+                .clipped_samples
+                .saturating_add(write_output(output, float));
         }
         if data.is_empty() {
             if let Some(process) = &mut config.process_callback {

@@ -141,7 +141,7 @@ impl Harness {
                         timestamp: 1_000_000 + chunk as i64 * 3_000_000,
                         samples: (chunk * chunk_frames + 1..=(chunk + 1) * chunk_frames)
                             .flat_map(|frame| {
-                                std::iter::repeat_n(frame as i32 * 1024, channels as usize)
+                                std::iter::repeat_n(frame as f32 / 2_097_152.0, channels as usize)
                             })
                             .collect::<Vec<_>>()
                             .into(),
@@ -218,7 +218,7 @@ impl Harness {
                 queue.push(AudioBuffer {
                     timestamp: first_frame * 1000,
                     samples: (first_frame + 1..=first_frame + 16)
-                        .map(|x| x as i32 * 1024)
+                        .map(|x| x as f32 / 2_097_152.0)
                         .collect::<Vec<_>>()
                         .into(),
                     format: AudioFormat {
@@ -311,7 +311,7 @@ fn callback_deferred_start_preserves_pcm_until_matching_release() {
         let buffer = AudioBuffer {
             timestamp: start_us,
             samples: (1..=25)
-                .flat_map(|frame| [frame * 1024; 2])
+                .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                 .collect::<Vec<_>>()
                 .into(),
             format: AudioFormat {
@@ -415,7 +415,7 @@ fn silent_callback_window_starts_frame_zero_with_device_delay() {
             queue.push(AudioBuffer {
                 timestamp: start_us,
                 samples: (1..=960)
-                    .flat_map(|frame| [frame * 1024; 2])
+                    .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                     .collect::<Vec<_>>()
                     .into(),
                 format: AudioFormat {
@@ -1053,7 +1053,7 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
             let mut queue = queue.lock();
             queue.push(AudioBuffer {
                 timestamp: 1_000,
-                samples: vec![1 << 30; 128].into(),
+                samples: [1.5, -1.5].repeat(64).into(),
                 format: format.clone(),
             });
             (queue.queued_frames(1), queue.buffer_count())
@@ -1072,14 +1072,15 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
         gain_control: gain,
         static_delay_us: Arc::new(AtomicU64::new(0)),
         process_callback: Some(Box::new(move |samples| {
-            let expected = if hook_playing.load(Ordering::Relaxed) {
-                0.25
-            } else {
-                0.0
-            };
-            for sample in samples.iter_mut() {
-                assert_eq!(*sample, expected);
-                *sample += 0.125;
+            for (i, sample) in samples.iter_mut().enumerate() {
+                if hook_playing.load(Ordering::Relaxed) {
+                    // Finite peaks must survive until the device gain attenuates them.
+                    assert_eq!(*sample, if i % 2 == 0 { 0.75 } else { -0.75 });
+                    *sample *= 2.0;
+                } else {
+                    assert_eq!(*sample, 0.0);
+                    *sample = 0.125;
+                }
             }
             hook_observed.fetch_add(samples.len(), Ordering::Relaxed);
         })),
@@ -1092,7 +1093,7 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
         config,
         owner.clone(),
         scope,
-        diagnostics,
+        diagnostics.clone(),
     )
     .unwrap();
     let timestamp = |micros: u64| OutputStreamTimestamp {
@@ -1122,7 +1123,12 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
         None,
         now,
     );
-    assert_eq!(output, [0.375; 45]);
+    assert_eq!(
+        output,
+        std::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+    );
+    worker.step(now);
+    assert_eq!(diagnostics.snapshot().clipped_samples, 45);
     assert_eq!(observed.load(Ordering::Relaxed), 46);
     assert_eq!(owner.consumed_frames(scope).unwrap(), 45);
 }
@@ -1618,7 +1624,7 @@ fn callback_streaming_append_preserves_continuous_pcm() {
                     let buffer = AudioBuffer {
                         timestamp: 1_000_000 + chunk as i64 * 20_000,
                         samples: (chunk * chunk_frames + 1..=(chunk + 1) * chunk_frames)
-                            .flat_map(|frame| [frame as i32 * 1024; 2])
+                            .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                             .collect::<Vec<_>>()
                             .into(),
                         format: AudioFormat {
@@ -1712,7 +1718,7 @@ fn callback_streaming_replacement_rebuilds_future_pcm() {
         let buffer = AudioBuffer {
             timestamp: time_ms * 1_000,
             samples: (first..first + frames as i32)
-                .flat_map(|frame| [frame * 1024; 2])
+                .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                 .collect::<Vec<_>>()
                 .into(),
             format: AudioFormat {
@@ -1873,7 +1879,7 @@ fn callback_start_alignment_after_clear_uses_new_source_only() {
                 queue.push(AudioBuffer {
                     timestamp: 4_000_000,
                     samples: (10_001..=10_100)
-                        .flat_map(|id| [id * 1024; 2])
+                        .flat_map(|id| [id as f32 / 2_097_152.0; 2])
                         .collect::<Vec<_>>()
                         .into(),
                     format: AudioFormat {
@@ -2027,7 +2033,7 @@ fn assert_media_gap(resume_tick: i64, lead_ticks: i64, shift_us: i64) {
         let buffer = AudioBuffer {
             timestamp: 1_000_000 + chunk * 20_000 + if chunk >= 40 { shift_us } else { 0 },
             samples: (chunk * 960 + 1..=(chunk + 1) * 960)
-                .flat_map(|frame| [frame as i32 * 1024; 2])
+                .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                 .collect::<Vec<_>>()
                 .into(),
             format: AudioFormat {
@@ -2112,7 +2118,7 @@ fn media_timeline_44100_short_tail_and_retirement_only_preserve_exact_end() {
             let buffer = AudioBuffer {
                 timestamp: 1_000_000,
                 samples: (1..=1001)
-                    .flat_map(|frame| [frame * 1024; 2])
+                    .flat_map(|frame| [frame as f32 / 2_097_152.0; 2])
                     .collect::<Vec<_>>()
                     .into(),
                 format: AudioFormat {
@@ -2198,7 +2204,7 @@ fn media_timeline_entirely_expired_initial_tail_is_disposed_without_audio() {
         let publication = queue.publication.clone().unwrap();
         let buffer = AudioBuffer {
             timestamp: 1_000_000,
-            samples: Arc::from([1024, 1024, 2048, 2048]),
+            samples: Arc::from([1.0, 1.0, 2.0, 2.0].map(|id| id / 2_097_152.0)),
             format: AudioFormat {
                 codec: Codec::Pcm,
                 sample_rate: 44_100,
@@ -2252,7 +2258,7 @@ fn assert_late_start_gap(reanchor: bool, suffix_start: i64) {
         let buffer = AudioBuffer {
             timestamp,
             samples: (first_id..first_id + frames as i32)
-                .flat_map(|id| [id * 1024; 2])
+                .flat_map(|id| [id as f32 / 2_097_152.0; 2])
                 .collect::<Vec<_>>()
                 .into(),
             format: AudioFormat {

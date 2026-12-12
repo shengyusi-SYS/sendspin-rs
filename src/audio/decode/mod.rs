@@ -17,6 +17,6 @@ use std::sync::Arc;
 
 /// Decoder trait for audio codecs
 pub trait Decoder {
-    /// Decode raw audio data into samples
-    fn decode(&self, data: &[u8]) -> Result<Arc<[i32]>, Error>;
+    /// Decode a packet into interleaved f32 samples with nominal full scale at ±1.0.
+    fn decode(&self, data: &[u8]) -> Result<Arc<[f32]>, Error>;
 }

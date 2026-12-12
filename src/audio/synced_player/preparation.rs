@@ -38,7 +38,7 @@ pub(super) struct Window {
     pub epoch: u64,
     pub source_base: u64,
     pub frames: Vec<Frame>,
-    pub pcm: Vec<i32>,
+    pub pcm: Vec<f32>,
     pub valid: usize,
     pub skipped_tail: Option<Frame>,
 }
@@ -51,12 +51,12 @@ impl Window {
         }
         let samples = frames.checked_mul(channels)?;
         std::alloc::Layout::array::<Frame>(frames).ok()?;
-        std::alloc::Layout::array::<i32>(samples).ok()?;
+        std::alloc::Layout::array::<f32>(samples).ok()?;
         Some(Self {
             epoch: 0,
             source_base: 0,
             frames: vec![Frame::default(); frames],
-            pcm: vec![0; samples],
+            pcm: vec![0.0; samples],
             valid: 0,
             skipped_tail: None,
         })
@@ -186,7 +186,7 @@ mod tests {
     use crate::audio::{AudioBuffer, AudioFormat, Codec};
     use std::sync::Arc;
 
-    fn source(timestamp: i64, samples: &[i32]) -> AudioBuffer {
+    fn source(timestamp: i64, samples: &[f32]) -> AudioBuffer {
         AudioBuffer {
             timestamp,
             samples: Arc::from(samples),
@@ -203,9 +203,9 @@ mod tests {
     #[test]
     fn renderer_realtime_preparation_reconciles_timestamp_order_without_pcm_replay() {
         let mut canonical = PlaybackQueue::new();
-        canonical.push(source(0, &[1, 2]));
-        canonical.push(source(4_000, &[5, 6]));
-        canonical.push(source(2_000, &[3, 4]));
+        canonical.push(source(0, &[1.0, 2.0]));
+        canonical.push(source(4_000, &[5.0, 6.0]));
+        canonical.push(source(2_000, &[3.0, 4.0]));
         let mut private = PlaybackQueue::new();
         private.queue.reserve(3);
         canonical.copy_source_into(&mut private);
@@ -214,7 +214,7 @@ mod tests {
         let metadata_allocation = window.frames.as_ptr();
         private.prepare_window(&mut window, 7, 0, 1, 1_000);
         assert_eq!(window.valid, 4);
-        assert_eq!(&window.pcm[..4], &[1, 2, 3, 4]);
+        assert_eq!(&window.pcm[..4], &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(
             canonical.queued_frames(1),
             6,
@@ -226,21 +226,21 @@ mod tests {
         canonical.copy_source_into(&mut private);
         private.prepare_window(&mut window, 8, 4, 1, 1_000);
         assert_eq!(window.valid, 2);
-        assert_eq!(&window.pcm[..2], &[5, 6]);
+        assert_eq!(&window.pcm[..2], &[5.0, 6.0]);
         assert_eq!(window.pcm.as_ptr(), pcm_allocation);
         assert_eq!(window.frames.as_ptr(), metadata_allocation);
         assert_eq!(window.source_base, 4);
         canonical.reconcile_source(window.frames[1].position);
         assert_eq!(canonical.queued_frames(1), 0);
         canonical.clear();
-        canonical.push(source(0, &[9]));
+        canonical.push(source(0, &[9.0]));
         assert_eq!(canonical.queue.front().unwrap().source_id, 4);
     }
 
     #[test]
     fn renderer_realtime_preparation_publishes_stale_retirement_without_fake_consumption() {
         let mut canonical = PlaybackQueue::new();
-        canonical.push(source(0, &[1, 2]));
+        canonical.push(source(0, &[1.0, 2.0]));
         canonical.cursor_us = 10_000;
         let mut private = PlaybackQueue::new();
         private.queue.reserve(1);

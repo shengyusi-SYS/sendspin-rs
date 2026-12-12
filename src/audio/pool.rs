@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 /// Buffer pool for reusing audio sample buffers
 pub struct BufferPool {
-    pool: Arc<ArrayQueue<Vec<i32>>>,
+    pool: Arc<ArrayQueue<Vec<f32>>>,
     capacity: usize,
 }
 
@@ -23,7 +23,7 @@ impl BufferPool {
         // Pre-allocate buffers
         for _ in 0..pool_size {
             let mut buf = Vec::with_capacity(buffer_capacity);
-            buf.resize(buffer_capacity, i32::EQUILIBRIUM);
+            buf.resize(buffer_capacity, f32::EQUILIBRIUM);
             buf.clear(); // Clear so len() is 0 but capacity is preserved
             let _ = pool.push(buf);
         }
@@ -35,7 +35,7 @@ impl BufferPool {
     }
 
     /// Get a buffer from the pool (or allocate if pool is empty)
-    pub fn get(&self) -> Vec<i32> {
+    pub fn get(&self) -> Vec<f32> {
         self.pool.pop().unwrap_or_else(|| {
             log::warn!(
                 "Buffer pool exhausted (capacity={} samples); falling back to heap allocation",
@@ -46,7 +46,7 @@ impl BufferPool {
     }
 
     /// Return a buffer to the pool
-    pub fn put(&self, mut buf: Vec<i32>) {
+    pub fn put(&self, mut buf: Vec<f32>) {
         buf.clear();
         let _ = self.pool.push(buf); // Ignore if pool is full
     }

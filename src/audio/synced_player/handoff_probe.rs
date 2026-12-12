@@ -196,7 +196,7 @@ impl ClaimGate {
 }
 
 struct PreparedFrame {
-    sample: i32,
+    sample: f32,
     source_frames: u64,
 }
 
@@ -243,7 +243,7 @@ impl PreparedSource {
         // not a committed consumption count. Reuse the actual queue's stale
         // prefix behavior instead of slicing PCM with a second timestamp rule.
         cursor.cursor_us = cursor_us;
-        let mut last = [0];
+        let mut last = [0.0];
         let mut frames = Vec::with_capacity(steps.len());
         for &step in steps {
             // A complete-source window ends on the final source consumption.
@@ -286,9 +286,9 @@ struct PreparedConsumer<'a> {
 }
 
 impl<'a> PreparedConsumer<'a> {
-    fn render_active(&mut self, output: &mut [i32]) -> usize {
+    fn render_active(&mut self, output: &mut [f32]) -> usize {
         assert!(self.gate.view().callback_active(), "reader requires ACTIVE");
-        output.fill(0);
+        output.fill(0.0);
         if output.is_empty() {
             return 0;
         }
@@ -325,7 +325,7 @@ impl<'a> PreparedConsumer<'a> {
     }
 }
 
-fn source_pcm(samples: &[i32]) -> AudioBuffer {
+fn source_pcm(samples: &[f32]) -> AudioBuffer {
     AudioBuffer {
         timestamp: 0,
         samples: Arc::from(samples),
@@ -342,16 +342,16 @@ fn source_pcm(samples: &[i32]) -> AudioBuffer {
 #[test]
 fn realtime_handoff_probe_reanchor_baseline_skips_expired_current_and_pending() {
     let mut queue = PlaybackQueue::new();
-    queue.push(source_pcm(&[1, 2, 3, 4]));
-    let mut middle = source_pcm(&[10, 11, 12, 13]);
+    queue.push(source_pcm(&[1.0, 2.0, 3.0, 4.0]));
+    let mut middle = source_pcm(&[10.0, 11.0, 12.0, 13.0]);
     middle.timestamp = 10_000;
     queue.push(middle);
-    let mut last = source_pcm(&[20, 21, 22, 23]);
+    let mut last = source_pcm(&[20.0, 21.0, 22.0, 23.0]);
     last.timestamp = 20_000;
     queue.push(last);
-    let mut sample = [0];
+    let mut sample = [0.0];
     assert!(queue.consume_next_frame(1, 1_000, Some(&mut sample)));
-    assert_eq!(sample, [1]);
+    assert_eq!(sample, [1.0]);
     // The production CorrectionReanchor closure changes only these cursor fields.
     queue.cursor_us = 20_000;
     queue.cursor_remainder = 0;
@@ -359,6 +359,6 @@ fn realtime_handoff_probe_reanchor_baseline_skips_expired_current_and_pending() 
     while queue.consume_next_frame(1, 1_000, Some(&mut sample)) {
         output.push(sample[0]);
     }
-    assert_eq!(output, [20, 21, 22, 23]);
+    assert_eq!(output, [20.0, 21.0, 22.0, 23.0]);
     assert_eq!(queue.queued_frames(1), 0);
 }

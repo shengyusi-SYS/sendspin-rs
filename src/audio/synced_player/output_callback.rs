@@ -396,7 +396,7 @@ mod tests {
             format: format.clone(),
         };
         assert!(matches!(
-            old.enqueue(input(audio_start, 1 << 29)),
+            old.enqueue(input(audio_start, 0.25)),
             EnqueueOutcome::Accepted { .. }
         ));
         assert_eq!(drive_until_sound(), 0.25);
@@ -434,7 +434,7 @@ mod tests {
         assert!(!finalization.ack.stream_released() && !finalization.ack.callback_stopped());
         assert_eq!(old.teardown().finalization(), Some(finalization));
         assert_eq!(
-            old.enqueue(input(audio_start, 1 << 29)),
+            old.enqueue(input(audio_start, 0.25)),
             EnqueueOutcome::Closed
         );
 
@@ -450,7 +450,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            next.enqueue(input(raw.now_micros(), -(1 << 29))),
+            next.enqueue(input(raw.now_micros(), -0.25)),
             EnqueueOutcome::Accepted { .. }
         ));
         assert_eq!(drive_until_sound(), -0.25);

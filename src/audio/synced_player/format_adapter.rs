@@ -68,7 +68,7 @@ mod tests {
         queue.push_with_timing(
             AudioBuffer {
                 timestamp: 1_000_000,
-                samples: Arc::from([10, 11, 12, 13]),
+                samples: Arc::from([10.0, 11.0, 12.0, 13.0]),
                 format,
             },
             None,

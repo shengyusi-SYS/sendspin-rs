@@ -3,11 +3,8 @@
 
 use std::sync::Arc;
 
-/// Sample type for audio data.
-///
-/// Represents a single audio sample. The value is expected to be in the range [-1.0, 1.0]
-/// when normalized, but stored as i32 for compatibility with cpal's sample format.
-pub type Sample = i32;
+/// Normalized audio sample. Finite peaks may exceed unity before device output.
+pub type Sample = f32;
 
 /// Audio codec type
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,7 +57,7 @@ impl AudioFormat {
 pub struct AudioBuffer {
     /// Server loop timestamp in microseconds.
     pub timestamp: i64,
-    /// Immutable, shareable sample data.
+    /// Immutable, interleaved f32 samples in source channel order.
     pub samples: Arc<[Sample]>,
     /// Audio format specification.
     pub format: AudioFormat,

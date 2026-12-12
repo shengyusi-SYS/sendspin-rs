@@ -249,7 +249,7 @@ mod tests {
         let player = harness.player();
         let input = |timestamp| AudioBuffer {
             timestamp,
-            samples: Arc::from([i32::MAX / 4; 5]),
+            samples: Arc::from([0.25; 5]),
             format: format.clone(),
         };
         assert_eq!(

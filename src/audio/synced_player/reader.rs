@@ -29,7 +29,7 @@ pub(super) struct Rendered {
 }
 
 pub(super) struct Reader {
-    last: Vec<i32>,
+    last: Vec<f32>,
     last_source_time: Option<i64>,
     output_source_time: Option<i64>,
     selected_media: Option<(i64, i64)>,
@@ -77,7 +77,7 @@ impl Reader {
         self.source_age.muted()
     }
 
-    fn gate_output(&mut self, destination: &mut [i32]) -> bool {
+    fn gate_output(&mut self, destination: &mut [f32]) -> bool {
         if !self.source_age.enabled() {
             return false;
         }
@@ -87,7 +87,7 @@ impl Reader {
         });
         let rate = presentation.map_or(1, |(_, rate, _)| rate);
         if !self.source_age.allow(self.output_source_time, now, rate) {
-            destination.fill(0);
+            destination.fill(0.0);
             return true;
         }
         false
@@ -100,7 +100,7 @@ impl Reader {
     pub(super) fn new(channels: usize) -> Self {
         assert_ne!(channels, 0);
         Self {
-            last: vec![0; channels],
+            last: vec![0.0; channels],
             last_source_time: None,
             output_source_time: None,
             selected_media: None,
@@ -143,7 +143,7 @@ impl Reader {
     fn take_frame(
         &mut self,
         pipe: &mut DeviceSide,
-        destination: &mut [i32],
+        destination: &mut [f32],
         read: FrameRead,
         visible: &mut usize,
         epoch: u64,
@@ -240,9 +240,8 @@ impl Reader {
                 FrameRead::RetireOnly => unreachable!("retirement does not copy PCM"),
                 FrameRead::Blend | FrameRead::PeekBlend => {
                     for (out, sample) in destination.iter_mut().zip(pcm) {
-                        // Widen before addition: full-scale same-sign samples must
-                        // neither overflow nor lose a bit before averaging.
-                        *out = ((i64::from(*out) + i64::from(*sample)) / 2) as i32;
+                        // Scale first so blending finite peaks cannot overflow.
+                        *out = *out * 0.5 + *sample * 0.5;
                     }
                 }
             }
@@ -291,7 +290,7 @@ impl Reader {
         callback: &CallbackGuard<'_>,
         checkpoint: &PublishedCheckpoint,
         progress: &AtomicU64,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         wanted: Option<CorrectionSchedule>,
     ) -> Rendered {
@@ -360,7 +359,7 @@ impl Reader {
         callback: &CallbackGuard<'_>,
         checkpoint: &PublishedCheckpoint,
         progress: &AtomicU64,
-        scratch: &mut [i32],
+        scratch: &mut [f32],
         target_us: i64,
         visible: &mut usize,
     ) -> bool {
@@ -405,7 +404,7 @@ impl Reader {
         callback: &CallbackGuard<'_>,
         checkpoint: &PublishedCheckpoint,
         progress: &AtomicU64,
-        output: &mut [i32],
+        output: &mut [f32],
         measured: bool,
         wanted: Option<CorrectionSchedule>,
         visible: &mut usize,
@@ -430,7 +429,7 @@ impl Reader {
         }
         if cleared {
             callback.finish_current();
-            self.last.fill(0);
+            self.last.fill(0.0);
             self.last_source_time = None;
         }
         match wanted {
@@ -512,7 +511,7 @@ impl Reader {
                     &mut consumed,
                 );
                 if self.waiting {
-                    destination.fill(0);
+                    destination.fill(0.0);
                     rendered.missing += 1;
                 } else {
                     rendered.inserted += 1;
@@ -574,7 +573,7 @@ impl Reader {
                 destination.copy_from_slice(&self.last);
                 self.output_source_time = self.last_source_time;
             } else {
-                destination.fill(0);
+                destination.fill(0.0);
                 self.output_source_time = None;
                 rendered.missing += 1;
             }
@@ -623,7 +622,7 @@ mod tests {
         let mut source = PlaybackQueue::new();
         source.push(AudioBuffer {
             timestamp: 0,
-            samples: Arc::from([11, 22]),
+            samples: Arc::from([11.0, 22.0]),
             format: AudioFormat {
                 codec: Codec::Pcm,
                 sample_rate: 1_000,
@@ -641,7 +640,7 @@ mod tests {
         let callback = gate.begin_callback();
         assert!(device.return_pending());
         let mut visible = device.visible();
-        let mut output = [0];
+        let mut output = [0.0];
         reader.render_with_budget(
             &mut device,
             &callback,
@@ -653,7 +652,7 @@ mod tests {
             &mut visible,
             None,
         );
-        assert_eq!(output, [11]);
+        assert_eq!(output, [11.0]);
         assert_eq!(visible, 0);
         assert_eq!(producer.reclaim(), 1);
         source.prepare_window(producer.builder_mut(), 0, 1, 1, 1_000);
@@ -671,7 +670,7 @@ mod tests {
         );
         assert_eq!(
             output,
-            [0],
+            [0.0],
             "a scratch block cannot replenish the callback's work budget"
         );
         assert_eq!(progress.load(Ordering::Acquire), 1);
@@ -685,7 +684,7 @@ mod tests {
             false,
             Some(CorrectionSchedule::default()),
         );
-        assert_eq!(output, [22]);
+        assert_eq!(output, [22.0]);
         assert_eq!(progress.load(Ordering::Acquire), 2);
     }
 
@@ -696,7 +695,7 @@ mod tests {
             let mut source = PlaybackQueue::new();
             source.push(AudioBuffer {
                 timestamp: 0,
-                samples: Arc::from((1..=503).collect::<Vec<i32>>()),
+                samples: Arc::from((1..=503).map(|x| x as f32).collect::<Vec<f32>>()),
                 format: AudioFormat {
                     codec: Codec::Pcm,
                     sample_rate: 1_000,
@@ -712,7 +711,7 @@ mod tests {
             let progress = AtomicU64::new(0);
             let mut reader = Reader::new(1);
             let plan = CorrectionPlanner::new().plan(error, 1_000, false);
-            let mut prefix = [0; 499];
+            let mut prefix = [0.0; 499];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -722,8 +721,8 @@ mod tests {
                 true,
                 Some(plan),
             );
-            assert_eq!(prefix, std::array::from_fn(|i| i as i32 + 1));
-            let mut single = [0];
+            assert_eq!(prefix, std::array::from_fn(|i| i as f32 + 1.0));
+            let mut single = [0.0];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -733,7 +732,7 @@ mod tests {
                 false,
                 Some(CorrectionSchedule::default()),
             );
-            assert_eq!(single, [500]);
+            assert_eq!(single, [500.0]);
             assert_eq!(progress.load(Ordering::Acquire), 500);
             reader.render(
                 &mut device,
@@ -744,7 +743,7 @@ mod tests {
                 true,
                 Some(plan),
             );
-            assert_eq!(single, if error > 0 { [501] } else { [500] });
+            assert_eq!(single, if error > 0 { [501.5] } else { [500.5] });
             assert_eq!(
                 progress.load(Ordering::Acquire),
                 if error > 0 { 502 } else { 500 }
@@ -761,7 +760,7 @@ mod tests {
                 false,
                 Some(plan),
             );
-            assert_eq!(single, [0]);
+            assert_eq!(single, [0.0]);
             assert_eq!(cleared.missing, 1);
             assert_eq!(cleared.consumed, 0);
             assert_eq!(producer.reclaim(), 1);
@@ -774,13 +773,14 @@ mod smoothing_tests {
     use super::*;
     use crate::audio::synced_player::{ingress::ControlGate, transport, PlaybackQueue};
     use crate::audio::{AudioBuffer, AudioFormat, Codec};
-    use std::sync::Arc;
 
-    fn render_ramp(plan: CorrectionSchedule, chunks: &[usize]) -> (Vec<i32>, u64, usize, usize) {
+    fn render_ramp(plan: CorrectionSchedule, chunks: &[usize]) -> (Vec<f32>, u64, usize, usize) {
         render_samples(
             plan,
             chunks,
-            (0..32).flat_map(|i| [i * 1000, -i * 1000]).collect(),
+            (0..32)
+                .flat_map(|i| [i as f32 * 1000.0, -(i as f32) * 1000.0])
+                .collect(),
             32,
         )
     }
@@ -788,19 +788,19 @@ mod smoothing_tests {
     fn render_samples(
         plan: CorrectionSchedule,
         chunks: &[usize],
-        samples: Vec<i32>,
+        samples: Vec<f32>,
         window_frames: usize,
-    ) -> (Vec<i32>, u64, usize, usize) {
+    ) -> (Vec<f32>, u64, usize, usize) {
         render_observed(plan, chunks, samples, window_frames, None)
     }
 
     fn render_observed(
         plan: CorrectionSchedule,
         chunks: &[usize],
-        samples: Vec<i32>,
+        samples: Vec<f32>,
         window_frames: usize,
         mut observer: Option<(PlayerScope, MediaOutputCallback)>,
-    ) -> (Vec<i32>, u64, usize, usize) {
+    ) -> (Vec<f32>, u64, usize, usize) {
         let frames = samples.len() / 2;
         let windows = frames.div_ceil(window_frames);
         let (mut producer, mut device) = transport::pipe(windows, window_frames, 2).unwrap();
@@ -827,7 +827,7 @@ mod smoothing_tests {
         let mut pcm = Vec::new();
         let (mut inserted, mut dropped) = (0, 0);
         for &frames in chunks {
-            let mut block = vec![0; frames * 2];
+            let mut block = vec![0.0; frames * 2];
             let mut visible = if device.return_pending() {
                 device.visible()
             } else {
@@ -868,7 +868,7 @@ mod smoothing_tests {
         let (pcm, consumed, inserted, dropped) = render_ramp(plan, &[3, 1, 4]);
         assert_eq!(
             &pcm[..10],
-            &[0, 0, 1000, -1000, 2000, -2000, 3500, -3500, 5000, -5000]
+            &[0.0, 0.0, 1000.0, -1000.0, 2000.0, -2000.0, 3500.0, -3500.0, 5000.0, -5000.0]
         );
         assert_eq!((consumed, inserted, dropped), (10, 0, 2));
         assert_eq!(pcm, render_ramp(plan, &[8]).0);
@@ -886,7 +886,9 @@ mod smoothing_tests {
         let (pcm, consumed, inserted, dropped) = render_observed(
             plan,
             &[3, 1, 4],
-            (0..32).flat_map(|i| [i * 1000, -i * 1000]).collect(),
+            (0..32)
+                .flat_map(|i| [i as f32 * 1000.0, -(i as f32) * 1000.0])
+                .collect(),
             32,
             Some((
                 renderer.mint_scope().unwrap(),
@@ -899,7 +901,7 @@ mod smoothing_tests {
         assert_eq!(spans.pop().unwrap(), (2000, 4000));
         assert_eq!(
             &pcm[..10],
-            &[0, 0, 1000, -1000, 2000, -2000, 2500, -2500, 3000, -3000]
+            &[0.0, 0.0, 1000.0, -1000.0, 2000.0, -2000.0, 2500.0, -2500.0, 3000.0, -3000.0]
         );
         assert_eq!((consumed, inserted, dropped), (6, 2, 0));
         assert_eq!(pcm, render_ramp(plan, &[8]).0);
@@ -918,7 +920,7 @@ mod smoothing_tests {
             },
         ] {
             // Correction falls on/across a prepared-window boundary.
-            let samples: Vec<_> = (0..32).flat_map(|_| [i32::MAX, i32::MIN]).collect();
+            let samples: Vec<_> = (0..32).flat_map(|_| [1.0, -1.0]).collect();
             let reference = render_samples(plan, &[8], samples.clone(), 32);
             for window_frames in [1, 3, 4] {
                 assert_eq!(
@@ -926,13 +928,15 @@ mod smoothing_tests {
                     reference
                 );
             }
-            assert_eq!(reference.0, vec![i32::MAX, i32::MIN].repeat(8));
+            assert_eq!(reference.0, vec![1.0, -1.0].repeat(8));
         }
     }
 
     #[test]
     fn uncorrected_pcm_is_bit_exact() {
-        let samples: Vec<_> = (0..32).flat_map(|i| [i * 1000, -i * 1000]).collect();
+        let samples: Vec<_> = (0..32)
+            .flat_map(|i| [i as f32 * 1000.0, -(i as f32) * 1000.0])
+            .collect();
         let result = render_samples(CorrectionSchedule::default(), &[3, 5], samples.clone(), 3);
         assert_eq!(result, (samples[..16].to_vec(), 8, 0, 0));
     }
@@ -943,10 +947,20 @@ mod smoothing_tests {
             insert_every_n_frames: 4,
             ..Default::default()
         };
-        let result = render_samples(plan, &[3, 1], vec![100, -100, 200, -200, 300, -300], 3);
+        let result = render_samples(
+            plan,
+            &[3, 1],
+            vec![100.0, -100.0, 200.0, -200.0, 300.0, -300.0],
+            3,
+        );
         assert_eq!(
             result,
-            (vec![100, -100, 200, -200, 300, -300, 300, -300], 3, 1, 0)
+            (
+                vec![100.0, -100.0, 200.0, -200.0, 300.0, -300.0, 300.0, -300.0],
+                3,
+                1,
+                0
+            )
         );
     }
 
@@ -955,7 +969,9 @@ mod smoothing_tests {
         // A ramp has zero second difference away from corrections. Compare
         // its correction corners against the previous hard skip/repeat policy.
         // This is a PCM property, not an assertion about perceived loudness.
-        let samples: Vec<_> = (0..2100).flat_map(|i| [i * 1000, -i * 1000]).collect();
+        let samples: Vec<_> = (0..2100)
+            .flat_map(|i| [i as f32 * 1000.0, -(i as f32) * 1000.0])
+            .collect();
         for dropping in [false, true] {
             let plan = CorrectionSchedule {
                 insert_every_n_frames: if dropping { 0 } else { 500 },
@@ -964,8 +980,8 @@ mod smoothing_tests {
             };
             let actual = render_samples(plan, &[2000], samples.clone(), 2100);
             let mut source = 0;
-            let mut last = 0;
-            let hard: Vec<i32> = (1..=2000)
+            let mut last = 0.0;
+            let hard: Vec<f32> = (1..=2000)
                 .map(|frame| {
                     if frame % 500 == 0 {
                         if !dropping {
@@ -973,20 +989,19 @@ mod smoothing_tests {
                         }
                         source += 1;
                     }
-                    last = source * 1000;
+                    last = source as f32 * 1000.0;
                     source += 1;
                     last
                 })
                 .collect();
-            let peak_corner = |mono: &[i32]| {
+            let peak_corner = |mono: &[f32]| {
                 mono.windows(3)
-                    .map(|w| (i64::from(w[2]) - 2 * i64::from(w[1]) + i64::from(w[0])).abs())
-                    .max()
-                    .unwrap()
+                    .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                    .fold(0.0, f32::max)
             };
             let smooth: Vec<_> = actual.0.iter().step_by(2).copied().collect();
-            assert_eq!(peak_corner(&hard), 1000);
-            assert_eq!(peak_corner(&smooth), 500);
+            assert_eq!(peak_corner(&hard), 1000.0);
+            assert_eq!(peak_corner(&smooth), 500.0);
             assert_eq!(actual.1, source as u64);
             assert_eq!((actual.2, actual.3), if dropping { (0, 4) } else { (4, 0) });
         }
@@ -1017,7 +1032,7 @@ mod source_age_tests {
                 bit_depth: 32,
                 codec_header: None,
             };
-            let buffer = |timestamp, samples: Vec<i32>| AudioBuffer {
+            let buffer = |timestamp, samples: Vec<f32>| AudioBuffer {
                 timestamp,
                 samples: Arc::from(samples),
                 format: format.clone(),
@@ -1025,7 +1040,7 @@ mod source_age_tests {
             // Old Hold owns the first two frames; the next callback's new
             // budget sees an expired frame and an unknown one before recovery.
             source.push_with_source_time(
-                buffer(-4_000, vec![-4, -3]),
+                buffer(-4_000, vec![-4.0, -3.0]),
                 None,
                 SourceFrameTime::Known {
                     linear_start_us: None,
@@ -1033,16 +1048,16 @@ mod source_age_tests {
                 },
             );
             source.push_with_source_time(
-                buffer(-2_000, vec![-2]),
+                buffer(-2_000, vec![-2.0]),
                 None,
                 SourceFrameTime::Known {
                     linear_start_us: None,
                     fixed_oldest_us: Some(-1_000_000),
                 },
             );
-            source.push(buffer(-1_000, vec![-1]));
+            source.push(buffer(-1_000, vec![-1.0]));
             source.push_with_source_time(
-                buffer(0, (1..=40).collect()),
+                buffer(0, (1..=40).map(|v| v as f32).collect()),
                 None,
                 SourceFrameTime::Known {
                     linear_start_us: Some(0),
@@ -1050,14 +1065,14 @@ mod source_age_tests {
                 },
             );
             source.push_with_source_time(
-                buffer(40_000, (41..=60).collect()),
+                buffer(40_000, (41..=60).map(|v| v as f32).collect()),
                 None,
                 SourceFrameTime::Known {
                     linear_start_us: Some(40_000),
                     fixed_oldest_us: Some(0),
                 },
             );
-            source.push(buffer(60_000, vec![61, 62]));
+            source.push(buffer(60_000, vec![61.0, 62.0]));
             source.prepare_window(producer.builder_mut(), 0, 0, 1, 1_000);
             assert!(producer.publish());
             let gate = ControlGate::default();
@@ -1071,7 +1086,7 @@ mod source_age_tests {
             assert!(policy.muted());
             reader.configure_source_age(old_hold, true);
             reader.set_presentation(Some(46_000 + extra_delay_us), 1_000, true);
-            let mut held = [1; 2];
+            let mut held = [1.0; 2];
             let held_result = reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1082,7 +1097,7 @@ mod source_age_tests {
                 None,
             );
             assert_eq!(
-                held, [0; 2],
+                held, [0.0; 2],
                 "the complete old Hold snapshot remains silent after the setter"
             );
             assert_eq!(progress.load(Ordering::Acquire), 2);
@@ -1090,7 +1105,7 @@ mod source_age_tests {
             assert!(reader.source_age_muted());
             reader.configure_source_age(policy.config(), true);
             reader.set_presentation(Some(48_000 + extra_delay_us), 1_000, true);
-            let mut inadmissible = [1; 2];
+            let mut inadmissible = [1.0; 2];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1101,13 +1116,13 @@ mod source_age_tests {
                 None,
             );
             assert_eq!(
-                inadmissible, [0; 2],
+                inadmissible, [0.0; 2],
                 "the new manual snapshot rejects expired and unknown frames"
             );
             assert_eq!(progress.load(Ordering::Acquire), 4);
             assert!(reader.source_age_muted());
             reader.set_presentation(Some(50_000 + extra_delay_us), 1_000, true);
-            let mut recovery = [0; 40];
+            let mut recovery = [0.0; 40];
             let recovery_result = reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1117,16 +1132,16 @@ mod source_age_tests {
                 false,
                 None,
             );
-            assert_eq!(&recovery[..39], &[0; 39]);
+            assert_eq!(&recovery[..39], &[0.0; 39]);
             assert_eq!(
                 (recovery_result.source_age_muted, recovery_result.missing),
                 (39, 0)
             );
-            assert_eq!(recovery[39], 40, "two healthy 20 ms blocks restore PCM");
+            assert_eq!(recovery[39], 40.0, "two healthy 20 ms blocks restore PCM");
             assert!(!reader.source_age_muted());
 
             reader.set_presentation(Some(90_000 + extra_delay_us), 1_000, true);
-            let mut output = [0; 20];
+            let mut output = [0.0; 20];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1139,9 +1154,9 @@ mod source_age_tests {
             let expected: Vec<_> = (0..20)
                 .map(|index| {
                     if index < expected_audible {
-                        41 + index as i32
+                        41.0 + index as f32
                     } else {
-                        0
+                        0.0
                     }
                 })
                 .collect();
@@ -1150,7 +1165,7 @@ mod source_age_tests {
             assert!(reader.source_age_muted());
 
             reader.set_presentation(Some(110_000 + extra_delay_us), 1_000, true);
-            let mut unknown = [1];
+            let mut unknown = [1.0];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1160,11 +1175,11 @@ mod source_age_tests {
                 false,
                 None,
             );
-            assert_eq!(unknown, [0], "unknown is silent on its first frame");
+            assert_eq!(unknown, [0.0], "unknown is silent on its first frame");
             assert_eq!(progress.load(Ordering::Acquire), 65);
             policy.set_policy(SourceAgePolicy::Automatic);
             reader.configure_source_age(policy.config(), false);
-            let mut automatic = [0];
+            let mut automatic = [0.0];
             reader.render(
                 &mut device,
                 &gate.begin_callback(),
@@ -1176,7 +1191,7 @@ mod source_age_tests {
             );
             assert_eq!(
                 automatic,
-                [62],
+                [62.0],
                 "automatic immediately restores ordinary PCM"
             );
             assert!(!reader.source_age_muted());
