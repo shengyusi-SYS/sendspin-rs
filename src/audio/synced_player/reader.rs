@@ -3,6 +3,7 @@
 
 use super::ingress::{CallbackGuard, PublishedCheckpoint, SourcePosition};
 use super::transport::DeviceSide;
+use super::{MediaOutputCallback, MediaOutputSpan, PlayerScope};
 use crate::audio::sync_correction::CorrectionSchedule;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,6 +32,9 @@ pub(super) struct Reader {
     last: Vec<i32>,
     last_source_time: Option<i64>,
     output_source_time: Option<i64>,
+    selected_media: Option<(i64, i64)>,
+    // A previous sample may itself be the blend of two source frames.
+    last_media: [Option<(i64, i64)>; 2],
     source_age: super::source_age::Gate,
     source_age_trusted: bool,
     position: Option<SourcePosition>,
@@ -99,6 +103,8 @@ impl Reader {
             last: vec![0; channels],
             last_source_time: None,
             output_source_time: None,
+            selected_media: None,
+            last_media: [None; 2],
             source_age: super::source_age::Gate::default(),
             source_age_trusted: false,
             position: None,
@@ -144,6 +150,7 @@ impl Reader {
         current: &mut u64,
         consumed: &mut u64,
     ) -> bool {
+        self.selected_media = None;
         while *visible > 0 {
             let offset = pipe.offset();
             let Some(window) = pipe.peek() else {
@@ -247,6 +254,15 @@ impl Reader {
                     .map(|(a, b)| a.min(b)),
                 FrameRead::RetireOnly => unreachable!("retirement does not emit provenance"),
             };
+            if !matches!(read, FrameRead::DiscardBefore(_)) {
+                // A format adapter can supply an exact end for a fractional
+                // tail. Never extend the interval into padding or a later gap.
+                let end = frame.position.cursor_us;
+                self.selected_media = Some((
+                    frame.source_start_us,
+                    frame.position.media_end_us.unwrap_or(end),
+                ));
+            }
             if matches!(read, FrameRead::PeekBlend) {
                 // The next real output owns this frame and its source cursor.
                 return true;
@@ -293,6 +309,7 @@ impl Reader {
             measured,
             wanted,
             &mut visible,
+            None,
         )
     }
 
@@ -314,6 +331,7 @@ impl Reader {
             false,
             Some(self.schedule),
             visible,
+            None,
         );
         let mut current = callback.view().current();
         let mut consumed = progress.load(Ordering::Acquire);
@@ -356,6 +374,7 @@ impl Reader {
             false,
             Some(self.schedule),
             visible,
+            None,
         );
         let mut current = callback.view().current();
         let before = progress.load(Ordering::Acquire);
@@ -390,6 +409,7 @@ impl Reader {
         measured: bool,
         wanted: Option<CorrectionSchedule>,
         visible: &mut usize,
+        mut observer: Option<(PlayerScope, &mut MediaOutputCallback)>,
     ) -> Rendered {
         let channels = self.last.len();
         assert_eq!(output.len() % channels, 0);
@@ -398,6 +418,7 @@ impl Reader {
         let reanchored = view.timeline_reanchored();
         self.origin = None;
         if cleared || reanchored {
+            self.last_media = [None; 2];
             self.timeline = view.epoch();
             self.position = None;
             self.source_age.unavailable();
@@ -426,6 +447,31 @@ impl Reader {
         let before = progress.load(Ordering::Acquire);
         let mut consumed = before;
         let mut rendered = Rendered::default();
+        // Coalesce adjacent selections in constant space. A correction can
+        // blend two frames across a gap, so report each contribution separately.
+        let mut pending: Option<MediaOutputSpan> = None;
+        let mut report = |selected: Option<(i64, i64)>| {
+            let (Some((scope, callback)), Some((start_us, end_us))) = (observer.as_mut(), selected)
+            else {
+                return;
+            };
+            if start_us >= end_us {
+                return;
+            }
+            if let Some(span) = pending.as_mut() {
+                if start_us >= span.start_us && start_us <= span.end_us {
+                    span.end_us = span.end_us.max(end_us);
+                    return;
+                }
+                callback(*span);
+            }
+            pending = Some(MediaOutputSpan {
+                scope: *scope,
+                epoch: view.epoch(),
+                start_us,
+                end_us,
+            });
+        };
         for (index, destination) in output.chunks_exact_mut(channels).enumerate() {
             if index > 0 {
                 if let Some((_, _, frame)) = &mut self.presentation {
@@ -474,8 +520,16 @@ impl Reader {
                 if self.waiting {
                     self.output_source_time = None;
                 }
-                if self.gate_output(destination) && !self.waiting {
-                    rendered.source_age_muted += 1;
+                if self.gate_output(destination) {
+                    if !self.waiting {
+                        rendered.source_age_muted += 1;
+                    }
+                } else if self.selected_media.is_some() {
+                    // Both sides of a successful interpolation are real input.
+                    // Repeating the previous sample without lookahead is filler.
+                    report(self.last_media[0]);
+                    report(self.last_media[1]);
+                    report(self.selected_media);
                 }
                 continue;
             }
@@ -490,6 +544,7 @@ impl Reader {
                     &mut current,
                     &mut consumed,
                 );
+            let first = if dropped { self.selected_media } else { None };
             if self.take_frame(
                 pipe,
                 destination,
@@ -507,11 +562,13 @@ impl Reader {
                     rendered.dropped += 1;
                 }
                 self.last.copy_from_slice(destination);
+                self.last_media = [first, self.selected_media];
                 self.last_source_time = self.output_source_time;
             } else if dropped {
                 // The first frame is real even when the second falls across a
                 // future gap. Preserve it instead of replacing it with silence.
                 self.last.copy_from_slice(destination);
+                self.last_media = [first, self.selected_media];
                 self.last_source_time = self.output_source_time;
             } else if step == 2 && !self.waiting {
                 destination.copy_from_slice(&self.last);
@@ -521,8 +578,13 @@ impl Reader {
                 self.output_source_time = None;
                 rendered.missing += 1;
             }
-            if self.gate_output(destination) && rendered.missing == missing_before {
-                rendered.source_age_muted += 1;
+            if self.gate_output(destination) {
+                if rendered.missing == missing_before {
+                    rendered.source_age_muted += 1;
+                }
+            } else {
+                report(first);
+                report(self.selected_media);
             }
             if rendered.first_output_frame.is_none() && self.origin.is_some() {
                 rendered.first_output_frame = Some(index);
@@ -537,6 +599,9 @@ impl Reader {
             if let Some((_, _, frame)) = &mut self.presentation {
                 *frame += 1;
             }
+        }
+        if let (Some((_, callback)), Some(span)) = (observer, pending) {
+            callback(span);
         }
         rendered.consumed = consumed - before;
         rendered.source_cursor_us = self.origin;
@@ -586,6 +651,7 @@ mod tests {
             false,
             Some(CorrectionSchedule::default()),
             &mut visible,
+            None,
         );
         assert_eq!(output, [11]);
         assert_eq!(visible, 0);
@@ -601,6 +667,7 @@ mod tests {
             false,
             Some(CorrectionSchedule::default()),
             &mut visible,
+            None,
         );
         assert_eq!(
             output,
@@ -724,6 +791,16 @@ mod smoothing_tests {
         samples: Vec<i32>,
         window_frames: usize,
     ) -> (Vec<i32>, u64, usize, usize) {
+        render_observed(plan, chunks, samples, window_frames, None)
+    }
+
+    fn render_observed(
+        plan: CorrectionSchedule,
+        chunks: &[usize],
+        samples: Vec<i32>,
+        window_frames: usize,
+        mut observer: Option<(PlayerScope, MediaOutputCallback)>,
+    ) -> (Vec<i32>, u64, usize, usize) {
         let frames = samples.len() / 2;
         let windows = frames.div_ceil(window_frames);
         let (mut producer, mut device) = transport::pipe(windows, window_frames, 2).unwrap();
@@ -751,7 +828,12 @@ mod smoothing_tests {
         let (mut inserted, mut dropped) = (0, 0);
         for &frames in chunks {
             let mut block = vec![0; frames * 2];
-            let result = reader.render(
+            let mut visible = if device.return_pending() {
+                device.visible()
+            } else {
+                0
+            };
+            let result = reader.render_with_budget(
                 &mut device,
                 &gate.begin_callback(),
                 &checkpoint,
@@ -759,6 +841,10 @@ mod smoothing_tests {
                 &mut block,
                 true,
                 Some(plan),
+                &mut visible,
+                observer
+                    .as_mut()
+                    .map(|(scope, callback)| (*scope, callback)),
             );
             assert_eq!(result.missing, 0);
             let snapshot = checkpoint.read(&gate, &progress).unwrap();
@@ -794,7 +880,23 @@ mod smoothing_tests {
             insert_every_n_frames: 4,
             ..Default::default()
         };
-        let (pcm, consumed, inserted, dropped) = render_ramp(plan, &[3, 1, 4]);
+        use crate::audio::synced_player::{RendererOwner, RendererQueueLimits};
+        let renderer = RendererOwner::new(RendererQueueLimits::new(32, 4, 32).unwrap());
+        let (mut tx, mut spans) = rtrb::RingBuffer::new(8);
+        let (pcm, consumed, inserted, dropped) = render_observed(
+            plan,
+            &[3, 1, 4],
+            (0..32).flat_map(|i| [i * 1000, -i * 1000]).collect(),
+            32,
+            Some((
+                renderer.mint_scope().unwrap(),
+                Box::new(move |span| {
+                    tx.push((span.start_us, span.end_us)).unwrap();
+                }),
+            )),
+        );
+        assert_eq!(spans.pop().unwrap(), (0, 3000));
+        assert_eq!(spans.pop().unwrap(), (2000, 4000));
         assert_eq!(
             &pcm[..10],
             &[0, 0, 1000, -1000, 2000, -2000, 2500, -2500, 3000, -3000]
@@ -1016,7 +1118,10 @@ mod source_age_tests {
                 None,
             );
             assert_eq!(&recovery[..39], &[0; 39]);
-            assert_eq!((recovery_result.source_age_muted, recovery_result.missing), (39, 0));
+            assert_eq!(
+                (recovery_result.source_age_muted, recovery_result.missing),
+                (39, 0)
+            );
             assert_eq!(recovery[39], 40, "two healthy 20 ms blocks restore PCM");
             assert!(!reader.source_age_muted());
 

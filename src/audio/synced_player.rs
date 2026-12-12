@@ -70,6 +70,26 @@ mod runtime;
 /// (~1 ns vs the ~200 us callback budget).
 pub type ProcessCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 
+/// A half-open interval of source media rendered in one output callback.
+/// Coordinates use the enqueued media timeline, independent of device time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaOutputSpan {
+    /// Renderer that selected the media.
+    pub scope: PlayerScope,
+    /// Control epoch of the active callback within this scope.
+    pub epoch: u64,
+    /// Inclusive source start in microseconds.
+    pub start_us: i64,
+    /// Exclusive source end in microseconds.
+    pub end_us: i64,
+}
+
+/// Reports real media selected for output before user gain and post-processing.
+/// A callback may report multiple disjoint spans. Interpolation may report the
+/// same frame again. Discarded prefixes, starvation and source-age silence are
+/// excluded. The same real-time restrictions as [`ProcessCallback`] apply.
+pub type MediaOutputCallback = Box<dyn FnMut(MediaOutputSpan) + Send + 'static>;
+
 /// Maximum static delay in milliseconds. The Sendspin protocol defines
 /// `static_delay_ms` over 0–5000; values outside that range are rejected.
 pub const MAX_STATIC_DELAY_MS: u16 = 5000;
@@ -195,6 +215,7 @@ impl OutputSelection {
 
 /// Configuration for [`SyncedPlayer`] construction.
 pub struct SyncedPlayerConfig {
+    media_output_callback: Option<MediaOutputCallback>,
     /// Explicitly selected, leased audio output device.
     device: Device,
     output: Option<(OutputSelection, Option<Box<dyn PcmFormatAdapter>>)>,
@@ -220,11 +241,19 @@ impl SyncedPlayerConfig {
     pub fn new(device: Device) -> Self {
         Self {
             device,
+            media_output_callback: None,
             output: None,
             volume: 100,
             muted: false,
             buffer_size: None,
         }
+    }
+
+    /// Observe selected media synchronously on this renderer's audio thread.
+    /// The observer must not allocate, block, panic or call back into the player.
+    pub fn with_media_output_callback(mut self, callback: MediaOutputCallback) -> Self {
+        self.media_output_callback = Some(callback);
+        self
     }
 
     /// Use the selected configuration on the leased device. An optional
@@ -900,6 +929,7 @@ fn classify_output_timestamp(
 
 /// Bundles gain and post-processing parameters for the data callback.
 struct CallbackConfig {
+    media_output_callback: Option<MediaOutputCallback>,
     // Internal allocation input, never a request to change the device period.
     // None reserves against the existing admitted-source bound.
     max_callback_frames: Option<usize>,
@@ -1327,6 +1357,7 @@ impl SyncedPlayer {
         };
 
         let mut cb_config = CallbackConfig {
+            media_output_callback: config.media_output_callback,
             max_callback_frames: None,
             gain_control: gain.clone(),
             process_callback,

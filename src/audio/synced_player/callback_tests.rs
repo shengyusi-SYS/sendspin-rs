@@ -62,6 +62,14 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    fn observe_media(&mut self) -> rtrb::Consumer<MediaOutputSpan> {
+        let (mut tx, rx) = rtrb::RingBuffer::new(32);
+        self.callback.prepared.config.media_output_callback = Some(Box::new(move |span| {
+            tx.push(span).unwrap();
+        }));
+        rx
+    }
+
     fn new(sample_rate: u32) -> Self {
         Self::with_channels(sample_rate, 2)
     }
@@ -156,6 +164,7 @@ impl Harness {
             clock,
             format,
             CallbackConfig {
+                media_output_callback: None,
                 max_callback_frames,
                 gain_control: gain_control.clone(),
                 process_callback,
@@ -1058,6 +1067,7 @@ fn callback_fixed_scratch_hook_processes_every_sample_after_gain() {
     let hook_playing = Arc::clone(&playing);
     let hook_observed = Arc::clone(&observed);
     let config = CallbackConfig {
+        media_output_callback: None,
         max_callback_frames: Some(10),
         gain_control: gain,
         static_delay_us: Arc::new(AtomicU64::new(0)),
@@ -1226,6 +1236,7 @@ fn renderer_realtime_worker_join_finishes_before_terminal_ack() {
     };
     let diagnostics = SyncDiagnosticsReader::new(Arc::clone(&clock));
     let config = CallbackConfig {
+        media_output_callback: None,
         max_callback_frames: Some(10),
         gain_control: GainControl::new(100, false),
         process_callback: None,
@@ -1769,6 +1780,7 @@ fn callback_start_alignment_splits_first_block_at_target_frame() {
 fn callback_start_alignment_skips_only_late_source_prefix() {
     let mut h = Harness::new(1_000);
     h.render(OutputTimestampSource::DevicePresentation, 167_000);
+    let mut spans = h.observe_media();
     h.now_us = 848_000; // This block presents at 1015ms, 15ms after source start.
     let (data, consumed) = h.render(OutputTimestampSource::DevicePresentation, 167_000);
     let ids: Vec<_> = data
@@ -1778,6 +1790,10 @@ fn callback_start_alignment_skips_only_late_source_prefix() {
         .collect();
     assert_eq!(ids, (16..=25).collect::<Vec<_>>());
     assert_eq!(consumed, 25);
+    let first = spans.pop().unwrap();
+    assert_eq!(first.scope, h.scope);
+    assert_eq!((first.start_us, first.end_us), (1_015_000, 1_025_000));
+    assert!(spans.pop().is_err());
     assert_eq!(h.queue.lock().cursor_us, 1_025_000);
     assert_eq!(h.diagnostics.snapshot().raw_error_us, Some(0));
 }
@@ -1786,11 +1802,15 @@ fn callback_start_alignment_skips_only_late_source_prefix() {
 fn callback_start_alignment_handles_audio_rates_without_correction_tail() {
     for rate in [44_100, 48_000] {
         for offset_us in [-19_000i64, -5_000, 0, 15_000] {
+            // Warm up before both the scheduled start and the simulated block.
+            // A regressing callback timestamp would exercise fallback instead.
+            let start_us = (833_000 + offset_us) as u64;
             let mut h = Harness::new(rate);
+            h.now_us = start_us.min(833_000) - 10_000;
             h.render(OutputTimestampSource::DevicePresentation, 167_000);
+            let mut spans = h.observe_media();
             h.frames = rate as usize / 50;
-            h.now_us = (833_000 + offset_us) as u64;
-            let start_us = h.now_us;
+            h.now_us = start_us;
             let (data, consumed) = h.render(OutputTimestampSource::DevicePresentation, 167_000);
             let silent =
                 ((-offset_us).max(0) as u64 * u64::from(rate)).div_ceil(1_000_000) as usize;
@@ -1806,6 +1826,17 @@ fn callback_start_alignment_handles_audio_rates_without_correction_tail() {
                 (skipped + 1..=skipped + h.frames - silent).collect::<Vec<_>>()
             );
             assert_eq!(consumed as usize, skipped + h.frames - silent);
+            let selected = spans.pop().unwrap();
+            assert_eq!(
+                selected.start_us,
+                1_000_000 + (skipped * 1_000_000 / rate as usize) as i64
+            );
+            assert_eq!(
+                selected.end_us,
+                1_000_000 + (consumed * 1_000_000 / u64::from(rate)) as i64
+            );
+            assert!(spans.pop().is_err());
+            h.callback.prepared.config.media_output_callback = None;
             assert!(
                 h.diagnostics.snapshot().raw_error_us.unwrap().abs()
                     <= (1_000_000 / rate + 1) as i64
@@ -2114,12 +2145,15 @@ fn media_timeline_44100_short_tail_and_retirement_only_preserve_exact_end() {
                 .unwrap();
             assert_eq!(h.owner.media_boundary_us(h.scope), Ok(Some(1_020_000)));
         }
+        let mut spans = h.observe_media();
         let (audio, consumed) = h.render(OutputTimestampSource::DevicePresentation, 167_000);
         if retire {
             assert!(audio.iter().all(|sample| *sample == 0.0));
             assert_eq!(consumed, 0);
         } else {
             assert_eq!(consumed, 119);
+            let tail = spans.pop().unwrap();
+            assert_eq!((tail.start_us, tail.end_us), (1_020_000, 1_022_698));
             assert_eq!((audio[0] * 2_097_152.0).round() as i32, 883);
             assert_eq!((audio[236] * 2_097_152.0).round() as i32, 1001);
             assert!(audio[238..].iter().all(|sample| *sample == 0.0));
@@ -2136,7 +2170,24 @@ fn media_timeline_44100_short_tail_and_retirement_only_preserve_exact_end() {
             .iter()
             .all(|sample| *sample == 0.0));
         assert_eq!(h.owner.media_boundary_us(h.scope), Ok(Some(1_022_698)));
+        assert!(spans.pop().is_err());
     }
+}
+
+#[test]
+fn media_timeline_muted_fallback_still_reports_rendered_source() {
+    let mut h = Harness::new(1_000);
+    h.gain_control.set_mute(true);
+    for _ in 0..10 {
+        h.render(OutputTimestampSource::DevicePresentation, 167_000);
+    }
+    let mut spans = h.observe_media();
+    let (audio, consumed) = h.render(OutputTimestampSource::MonotonicFallback, 0);
+    assert!(audio.iter().all(|sample| *sample == 0.0));
+    assert_eq!(consumed, 10);
+    let span = spans.pop().unwrap();
+    assert_eq!(span.end_us - span.start_us, 10_000);
+    assert!(spans.pop().is_err());
 }
 
 #[test]
@@ -2302,7 +2353,9 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
         assert_eq!(consumed, h.frames as u64);
         let healthy_counts = h.diagnostics.snapshot();
 
+        let mut spans = h.observe_media();
         let (late, consumed) = h.render(OutputTimestampSource::DevicePresentation, 207_000);
+        assert!(spans.pop().is_err());
         assert!(
             late.iter().all(|sample| *sample == 0.0),
             "40 ms additional output latency exceeds the 80 ms age budget"
@@ -2310,7 +2363,10 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
         assert_eq!(consumed, h.frames as u64, "age mute must keep consuming");
         assert!(publication.source_age.muted());
         let late_counts = h.diagnostics.snapshot();
-        assert_eq!(late_counts.source_age_muted_frames - healthy_counts.source_age_muted_frames, h.frames as u64);
+        assert_eq!(
+            late_counts.source_age_muted_frames - healthy_counts.source_age_muted_frames,
+            h.frames as u64
+        );
         assert_eq!(late_counts.underrun_frames, healthy_counts.underrun_frames);
 
         publication
@@ -2318,8 +2374,12 @@ fn source_age_callback_reuses_presentation_and_calibration_and_auto_restores_pcm
             .set_policy(SourceAgePolicy::Automatic);
         let (automatic, consumed) = h.render(OutputTimestampSource::DevicePresentation, 207_000);
         assert!(automatic.iter().all(|sample| *sample > 0.0));
+        assert!(spans.pop().is_ok());
         assert_eq!(consumed, h.frames as u64);
         assert!(!publication.source_age.muted());
-        assert_eq!(h.diagnostics.snapshot().source_age_muted_frames, late_counts.source_age_muted_frames);
+        assert_eq!(
+            h.diagnostics.snapshot().source_age_muted_frames,
+            late_counts.source_age_muted_frames
+        );
     }
 }

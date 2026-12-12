@@ -31,8 +31,8 @@ pub use pool::BufferPool;
 pub use sync_correction::{CorrectionPlanner, CorrectionSchedule};
 pub use sync_diagnostics::{SyncClockDiagnostics, SyncDiagnosticsReader, SyncDiagnosticsSnapshot};
 pub use synced_player::{
-    AdaptedPcm, AudioBufferLifetime, DeviceDelayError, DeviceDelayMs, NegotiatedOutput,
-    PcmFormatAdapter, ProcessCallback, ReanchorRequired, SourceAgePolicy, SourceFrameTime,
-    SyncedPlayer, SyncedPlayerConfig,
+    AdaptedPcm, AudioBufferLifetime, DeviceDelayError, DeviceDelayMs, MediaOutputCallback,
+    MediaOutputSpan, NegotiatedOutput, PcmFormatAdapter, ProcessCallback, ReanchorRequired,
+    SourceAgePolicy, SourceFrameTime, SyncedPlayer, SyncedPlayerConfig,
 };
 pub use types::{AudioBuffer, AudioFormat, Codec};

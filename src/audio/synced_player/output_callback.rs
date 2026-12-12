@@ -289,6 +289,7 @@ mod tests {
             Arc::clone(&clock),
             format,
             CallbackConfig {
+                media_output_callback: None,
                 max_callback_frames: None,
                 gain_control: GainControl::new(100, false),
                 process_callback: Some(Box::new(|samples| samples.fill(0.5))),

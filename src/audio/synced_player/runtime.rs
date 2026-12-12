@@ -1102,6 +1102,10 @@ impl Device {
                     measured.is_some(),
                     wanted,
                     &mut visible,
+                    config
+                        .media_output_callback
+                        .as_mut()
+                        .map(|callback| (scope, callback)),
                 );
                 if origin.is_none() {
                     origin = rendered.source_cursor_us;

@@ -90,6 +90,7 @@ impl HeadlessPlayerHarness {
             clock,
             format.clone(),
             CallbackConfig {
+                media_output_callback: None,
                 max_callback_frames: None,
                 gain_control: gain.clone(),
                 process_callback: None,
@@ -123,6 +124,11 @@ impl HeadlessPlayerHarness {
             worker,
             origin,
         })
+    }
+
+    /// Observe the same media selections as a configured device callback.
+    pub fn set_media_output_callback(&mut self, callback: MediaOutputCallback) {
+        self.callback.config.media_output_callback = Some(callback);
     }
 
     pub fn player(&self) -> Arc<SyncedPlayer> {
