@@ -1457,8 +1457,7 @@ impl SyncedPlayer {
                 cb_config,
                 &callback_outputs,
                 diagnostics.clone(),
-            )
-            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+            )?;
             (
                 retained.stream,
                 retained.callback,
@@ -1481,17 +1480,13 @@ impl SyncedPlayer {
                 cb_config,
                 callback_outputs,
                 diagnostics.clone(),
-            )
-            .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))?;
+            )?;
             (stream, callback, None)
         };
-        if renderer.attach_prepared_output_stream(scope, stream, callback_control)
-            != RendererOperationOutcome::Applied
-        {
+        let attached = renderer.attach_prepared_output_stream(scope, stream, callback_control);
+        if let Err(error) = require_renderer_ownership(attached) {
             let _ = renderer.teardown(scope);
-            return Err(OpenError::Backend(OutputBackendError::new(
-                "renderer rejected opened stream ownership",
-            )));
+            return Err(error);
         }
         let started = match replacement {
             Some((callback, outputs)) => renderer
@@ -1502,18 +1497,12 @@ impl SyncedPlayer {
                 .unwrap_or(Ok(RendererOperationOutcome::Closed)),
             None => renderer.start_output_stream(scope),
         };
-        match started {
-            Ok(RendererOperationOutcome::Applied) => {}
-            Ok(_) => {
-                let _ = renderer.teardown(scope);
-                return Err(OpenError::Backend(OutputBackendError::new(
-                    "renderer rejected leased output stream startup",
-                )));
-            }
-            Err(error) => {
-                let _ = renderer.teardown(scope);
-                return Err(OpenError::Backend(error));
-            }
+        if let Err(error) = started
+            .map_err(OpenError::Backend)
+            .and_then(require_renderer_ownership)
+        {
+            let _ = renderer.teardown(scope);
+            return Err(error);
         }
         log::info!(
             "SyncedPlayer started: {} channels, {} Hz, {}-bit",
@@ -2085,7 +2074,7 @@ impl SyncedPlayer {
         mut cb_config: CallbackConfig,
         outputs: CallbackOutputs,
         diagnostics: SyncDiagnosticsReader,
-    ) -> Result<(Stream, output_callback::OutputCallbackControl), Error> {
+    ) -> Result<(Stream, output_callback::OutputCallbackControl), OpenError> {
         let scope = outputs.scope;
         let device_config = output.config();
         let mut stream_config = device_config.config();
@@ -2132,7 +2121,7 @@ impl SyncedPlayer {
                     },
                     move |err| errors.record(err),
                 )
-                .map_err(|e| Error::Output(e.to_string()));
+                .map_err(|e| OpenError::Backend(OutputBackendError::new(e.to_string())));
                 if result.is_err() {
                     let _ = renderer_for_preparation.teardown(scope);
                 }
@@ -2145,7 +2134,7 @@ impl SyncedPlayer {
             device
                 .id()
                 .map(|id| format!("{:?}", id))
-                .map_err(|e| Error::Output(e.to_string()))?,
+                .map_err(|e| OpenError::Backend(OutputBackendError::new(e.to_string())))?,
             device_config,
         );
         match device_config.sample_format() {
@@ -2160,10 +2149,7 @@ impl SyncedPlayer {
             SampleFormat::U16 => output_stream!(u16),
             SampleFormat::U32 => output_stream!(u32),
             SampleFormat::U64 => output_stream!(u64),
-            _ => Err(Error::Output(format!(
-                "Unsupported sample format: {:?}",
-                device_config.sample_format()
-            ))),
+            _ => Err(OpenError::UnsupportedFormat),
         }
     }
 }
@@ -2234,6 +2220,15 @@ impl PreparedOutputCallback {
     }
 }
 
+// A rejected renderer lease cannot be fixed by changing the device format.
+fn require_renderer_ownership(result: RendererOperationOutcome) -> Result<(), OpenError> {
+    match result {
+        RendererOperationOutcome::Applied => Ok(()),
+        RendererOperationOutcome::Closed => Err(OpenError::LeaseUnavailable),
+        RendererOperationOutcome::StaleScope => Err(OpenError::StaleGeneration),
+    }
+}
+
 fn prepare_output_execution(
     queue: Arc<Mutex<PlaybackQueue>>,
     clock_sync: Arc<Mutex<ClockSync>>,
@@ -2241,7 +2236,8 @@ fn prepare_output_execution(
     config: CallbackConfig,
     outputs: &CallbackOutputs,
     diagnostics: SyncDiagnosticsReader,
-) -> Result<PreparedOutputCallback, Error> {
+) -> Result<PreparedOutputCallback, OpenError> {
+    let backend = |e: Error| OpenError::Backend(OutputBackendError::new(e.to_string()));
     let (callback, worker) = make_output_callback(
         queue,
         clock_sync,
@@ -2250,11 +2246,12 @@ fn prepare_output_execution(
         outputs.renderer.clone(),
         outputs.scope,
         diagnostics,
-    )?;
+    )
+    .map_err(backend)?;
     outputs
         .renderer
-        .attach_preparation_resource(outputs.scope, Box::new(worker.spawn()?))
-        .map_err(|_| Error::Output("renderer rejected preparation ownership".into()))?;
+        .attach_preparation_resource(outputs.scope, Box::new(worker.spawn().map_err(backend)?))
+        .or_else(require_renderer_ownership)?;
     Ok(callback)
 }
 

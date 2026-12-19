@@ -331,3 +331,27 @@ fn high_precision_output_preserves_route_and_capacity_in_one_probe() {
         }
     }
 }
+
+#[test]
+fn occupied_renderer_is_not_a_device_format_failure() {
+    let preferred = SupportedStreamConfig::new(
+        2,
+        44_100,
+        SupportedBufferSize::Range { min: 64, max: 512 },
+        SampleFormat::F32,
+    );
+    let fixture = CountingOutputDevice::new(preferred, vec![]);
+    let owner = super::RendererOwner::new(super::default_renderer_limits(44_100).unwrap());
+    let scope = owner.mint_scope().unwrap();
+    let open = || {
+        SyncedPlayer::new_with_renderer(
+            audio_format(2),
+            clock_sync(),
+            SyncedPlayerConfig::new(fixture.as_device()),
+            owner.clone(),
+            scope,
+        )
+    };
+    let _player = open().unwrap();
+    assert!(matches!(open(), Err(super::OpenError::LeaseUnavailable)));
+}
