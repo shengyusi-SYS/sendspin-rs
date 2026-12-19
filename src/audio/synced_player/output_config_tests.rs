@@ -288,3 +288,46 @@ fn output_callback_capacity_matches_actual_stream_and_unknown_bound_for_existing
         );
     }
 }
+
+#[test]
+fn high_precision_output_preserves_route_and_capacity_in_one_probe() {
+    use SampleFormat::{F32, I16, I24, I32};
+    use SupportedBufferSize::Range;
+    let range = SupportedStreamConfigRange::new;
+    let original = Range { min: 64, max: 512 };
+    let wider = Range { min: 64, max: 2048 };
+    for (default, upgrades, expected, probes) in [
+        (I16, vec![I32, I24, F32], F32, 1),
+        (I16, vec![I32, I24], I24, 1),
+        (I16, vec![I32], I32, 1),
+        (I16, vec![], I16, 1),
+        (I24, vec![F32], I24, 0),
+    ] {
+        let preferred = SupportedStreamConfig::new(2, 44_100, original, default);
+        let mut ranges = vec![
+            range(2, 48_000, 96_000, wider, F32),
+            range(6, 44_100, 48_000, wider, F32),
+        ];
+        ranges.extend(
+            upgrades
+                .into_iter()
+                .map(|f| range(2, 44_100, 48_000, wider, f)),
+        );
+        let fixture = CountingOutputDevice::new(preferred, ranges);
+        let (choice, fallback) = SyncedPlayerConfig::new(fixture.as_device())
+            .negotiate_high_precision_output(&audio_format(2), preferred)
+            .unwrap();
+        assert_eq!(fixture.calls.lock().ranges, probes);
+        assert_eq!(choice.config().sample_format(), expected);
+        assert_eq!(choice.config().sample_rate(), 44_100);
+        assert_eq!(choice.config().channels(), 2);
+        if default == expected {
+            assert!(fallback.is_none());
+        } else {
+            assert_eq!(choice.callback_capacity(BufferSize::Default), Some(2048));
+            let fallback = fallback.unwrap();
+            assert_eq!(*fallback.config(), preferred);
+            assert_eq!(fallback.callback_capacity(BufferSize::Default), Some(512));
+        }
+    }
+}

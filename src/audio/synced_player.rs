@@ -277,7 +277,31 @@ impl SyncedPlayerConfig {
         preferred: SupportedStreamConfig,
     ) -> Result<NegotiatedOutput, OpenError> {
         validate_output_format(requested)?;
-        negotiate_device_output(&self.device, requested, preferred, true)
+        negotiate_device_output(
+            &self.device,
+            requested,
+            preferred,
+            OutputPolicy::AllowDefault,
+        )
+        .map(|(output, _)| output)
+    }
+
+    /// Prefer F32, I24 or I32 over a lower-precision output without changing
+    /// the rate or channels selected by [`Self::negotiate_device_format`].
+    /// Only an upgrade returns a second choice: the original negotiated
+    /// output, for use if opening the preferred stream fails on this lease.
+    pub fn negotiate_high_precision_output(
+        &self,
+        requested: &AudioFormat,
+        preferred: SupportedStreamConfig,
+    ) -> Result<(NegotiatedOutput, Option<NegotiatedOutput>), OpenError> {
+        validate_output_format(requested)?;
+        negotiate_device_output(
+            &self.device,
+            requested,
+            preferred,
+            OutputPolicy::HighPrecision,
+        )
     }
 
     /// Open with the result of [`Self::negotiate_device_format`] on this lease.
@@ -430,30 +454,71 @@ fn supported_output_configs(
         .map_err(|error| OpenError::Backend(OutputBackendError::new(error.to_string())))
 }
 
+enum OutputPolicy {
+    MatchSource,
+    AllowDefault,
+    HighPrecision,
+}
+
 fn negotiate_device_output(
     device: &Device,
     requested: &AudioFormat,
     preferred: SupportedStreamConfig,
-    fallback_to_default: bool,
-) -> Result<NegotiatedOutput, OpenError> {
-    if preferred.sample_rate() == requested.sample_rate
+    policy: OutputPolicy,
+) -> Result<(NegotiatedOutput, Option<NegotiatedOutput>), OpenError> {
+    let upgrade = matches!(policy, OutputPolicy::HighPrecision);
+    let direct = (preferred.sample_rate() == requested.sample_rate
         && preferred.channels() == u16::from(requested.channels)
         && supports_sample_format(preferred.sample_format())
-        && matches!(*preferred.buffer_size(), SupportedBufferSize::Range { min, max } if max > 0 && min <= max)
-    {
-        return Ok(NegotiatedOutput {
+        && matches!(*preferred.buffer_size(), SupportedBufferSize::Range { min, max } if max > 0 && min <= max))
+        .then_some(NegotiatedOutput {
             config: preferred,
             buffer_range: Some(*preferred.buffer_size()),
         });
-    }
 
-    let ranges: Vec<_> = supported_output_configs(device)?.collect();
-    let selected = match select_device_output_config(requested, preferred.sample_format(), &ranges)
-    {
-        Err(OpenError::UnsupportedFormat) if fallback_to_default => preferred,
-        result => result?,
+    if !upgrade || preferred.sample_format().bits_per_sample() >= 24 {
+        if let Some(output) = direct {
+            return Ok((output, None));
+        }
+    }
+    let ranges: Vec<_> = match supported_output_configs(device) {
+        Ok(ranges) => ranges.collect(),
+        // An optional precision probe must not invalidate a usable default.
+        Err(error) => return direct.map(|output| (output, None)).ok_or(error),
     };
-    Ok(NegotiatedOutput::with_ranges(selected, ranges.into_iter()))
+    let original = if let Some(output) = direct {
+        output
+    } else {
+        let selected =
+            match select_device_output_config(requested, preferred.sample_format(), &ranges) {
+                Err(OpenError::UnsupportedFormat)
+                    if !matches!(policy, OutputPolicy::MatchSource) =>
+                {
+                    preferred
+                }
+                result => result?,
+            };
+        NegotiatedOutput::with_ranges(selected, ranges.iter().copied())
+    };
+
+    let selected = original.config();
+    if upgrade && selected.sample_format().bits_per_sample() < 24 {
+        for format in [SampleFormat::F32, SampleFormat::I24, SampleFormat::I32] {
+            if let Some(config) = ranges
+                .iter()
+                .filter(|range| {
+                    range.channels() == selected.channels() && range.sample_format() == format
+                })
+                .find_map(|range| range.try_with_sample_rate(selected.sample_rate()))
+            {
+                return Ok((
+                    NegotiatedOutput::with_ranges(config, ranges.into_iter()),
+                    Some(original),
+                ));
+            }
+        }
+    }
+    Ok((original, None))
 }
 
 fn supports_sample_format(format: SampleFormat) -> bool {
@@ -1295,7 +1360,12 @@ impl SyncedPlayer {
                     let preferred = device.default_output_config().map_err(|error| {
                         OpenError::Backend(OutputBackendError::new(error.to_string()))
                     })?;
-                    let output = negotiate_device_output(&device, &format, preferred, false)?;
+                    let (output, _) = negotiate_device_output(
+                        &device,
+                        &format,
+                        preferred,
+                        OutputPolicy::MatchSource,
+                    )?;
                     (OutputSelection::Negotiated(output), None)
                 }
             }
